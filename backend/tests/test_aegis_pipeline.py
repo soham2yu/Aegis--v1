@@ -74,6 +74,13 @@ def test_pose_behavior_classification():
     kpts_crouch[16] = [135, 195, 0.9]
     assert classify_pose_posture(kpts_crouch, (80, 50, 160, 210))[0] == "CROUCHING"
 
+    # Close-up seated webcam (head + shoulders only, wide bbox, NO hips/ankles visible) must NOT trigger PERSON_DOWN
+    kpts_webcam = np.zeros((17, 3), dtype=np.float32)
+    kpts_webcam[0] = [160, 70, 0.95]
+    kpts_webcam[5] = [110, 120, 0.9]
+    kpts_webcam[6] = [210, 120, 0.9]
+    assert classify_pose_posture(kpts_webcam, (40, 30, 300, 170))[0] == "UPRIGHT"
+
 
 def test_phone_url_normalization():
     cands = normalize_phone_candidates("192.168.1.25:8080")
@@ -166,6 +173,9 @@ def test_camera_behavior_analytics_and_blockchain(tmp_path):
         )
         assert service.verify_evidence(db, rec.evidence_id)["is_authentic"] is True
         assert service.verify_evidence(db, rec.evidence_id, simulate_tamper=True)["tamper_detected"] is True
+        # Clean up synthetic test ledger row so live dashboard stats stay clean
+        db.delete(rec)
+        db.commit()
 
 
 def test_fastapi_real_endpoints():
@@ -184,3 +194,58 @@ def test_fastapi_real_endpoints():
         assert r_cams.status_code == 200
         for cam in r_cams.json():
             assert cam["source_type"] != "simulated"
+
+
+def test_real_vs_fake_and_distraction_intelligence():
+    from app.ai.intelligence_engine import analyze_camera_integrity, evaluate_real_vs_fake_and_distraction
+    from app.ai.ollama_advisor import _extract_json_block
+
+    # 1. Optical integrity: obstructed dark frame
+    dark = np.zeros((240, 320, 3), dtype=np.uint8)
+    _, dark_buf = cv2.imencode(".jpg", dark)
+    assert analyze_camera_integrity(dark_buf.tobytes()).status == "OBSTRUCTED_DARK"
+
+    # 2. Fake/benign alarm: hand near face/ear with NO confirmed phone object
+    fake_res = evaluate_real_vs_fake_and_distraction(
+        tracks=[{"global_track_id": "GLB-P-1", "object_class": "person", "behavior_label": "STANDING", "hand_near_ear": True, "has_phone_object": False}],
+        activity_type="PHONE_RECORDING_SUSPECTED",
+        zone_sensitivity="OPEN_PERIMETER",
+        confidence=0.80,
+        dwell_seconds=2.5,
+        has_phone_object=False,
+        hand_near_ear=True,
+    )
+    assert fake_res.verdict == "FAKE_OR_BENIGN"
+    assert fake_res.false_alarm_pct > fake_res.real_risk_score
+
+    # 3. Real risk: high-confidence weapon detection
+    real_res = evaluate_real_vs_fake_and_distraction(
+        tracks=[{"global_track_id": "GLB-P-2", "object_class": "person", "behavior_label": "STANDING", "has_weapon": True}],
+        activity_type="WEAPON_DETECTED",
+        zone_sensitivity="CRITICAL",
+        confidence=0.88,
+        dwell_seconds=3.0,
+    )
+    assert real_res.verdict == "REAL_RISK"
+    assert real_res.real_risk_score >= 60
+
+    # 4. Distraction / split-attention decoy (2 people: one waving, one crouching with bag)
+    dist_res = evaluate_real_vs_fake_and_distraction(
+        tracks=[
+            {"global_track_id": "GLB-P-1", "object_class": "person", "behavior_label": "HANDS_RAISED"},
+            {"global_track_id": "GLB-P-2", "object_class": "person", "behavior_label": "CROUCHING", "has_bag": True},
+        ],
+        activity_type="HANDS_RAISED",
+        zone_sensitivity="RESTRICTED",
+        confidence=0.85,
+        dwell_seconds=2.0,
+    )
+    assert dist_res.verdict == "DISTRACTION_SUSPECTED"
+    assert dist_res.distraction_pct >= 45
+    assert len(dist_res.distraction_flags) >= 1
+
+    # 5. JSON extractor handles markdown fenced VLM output
+    sample = 'Here is the analysis:\n```json\n{"verdict":"FAKE_OR_BENIGN","real_risk_score":12,"false_alarm_pct":85}\n```'
+    parsed = _extract_json_block(sample)
+    assert parsed is not None
+    assert parsed["verdict"] == "FAKE_OR_BENIGN"

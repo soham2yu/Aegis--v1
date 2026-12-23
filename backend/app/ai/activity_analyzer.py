@@ -72,8 +72,10 @@ def describe_track_plain_english(trk: TrackState) -> str:
         extras.append("looking to the left")
     elif trk.head_yaw == "LOOKING_RIGHT":
         extras.append("looking to the right")
-    if trk.has_phone:
-        extras.append("holding a mobile phone")
+    if trk.has_phone_object:
+        extras.append("holding a confirmed mobile phone")
+    elif trk.hand_near_ear:
+        extras.append("hand near face/ear (unconfirmed phone — could be resting/scratching)")
     if trk.has_bag:
         extras.append("carrying a bag")
     if trk.has_weapon:
@@ -150,7 +152,8 @@ class SuspiciousActivityAnalyzer:
                 zone_dwell = trk.dwell_seconds
 
             if trk.object_class == "person":
-                trk.has_phone = trk.hand_near_ear or any(_boxes_close_or_overlap(trk.bbox_xyxy, ph.bbox_xyxy) for ph in phones)
+                trk.has_phone_object = any(_boxes_close_or_overlap(trk.bbox_xyxy, ph.bbox_xyxy) for ph in phones)
+                trk.has_phone = trk.has_phone_object
                 trk.has_bag = any(_boxes_close_or_overlap(trk.bbox_xyxy, bg.bbox_xyxy) for bg in bags)
                 trk.has_weapon = any(_boxes_close_or_overlap(trk.bbox_xyxy, wp.bbox_xyxy) for wp in weapons)
 
@@ -246,7 +249,7 @@ class SuspiciousActivityAnalyzer:
                         )
                     )
 
-                if trk.has_phone and trk.dwell_seconds >= 1.5 and self._can_emit(camera_code, trk.global_track_id, "PHONE_RECORDING_SUSPECTED", ts):
+                if trk.has_phone_object and trk.dwell_seconds >= 1.8 and self._can_emit(camera_code, trk.global_track_id, "PHONE_RECORDING_SUSPECTED", ts):
                     events.append(
                         ActivityEvent(
                             camera_code=camera_code,
@@ -260,7 +263,7 @@ class SuspiciousActivityAnalyzer:
                             dwell_seconds=zone_dwell,
                             speed_norm=trk.speed_norm,
                             cameras_count=len(trk.cameras_visited),
-                            description=f"Mobile phone held by {trk.global_track_id} on {camera_code} (potential unauthorized recording).",
+                            description=f"Confirmed mobile phone object held by {trk.global_track_id} on {camera_code} (check whether authorized use or recording).",
                             bbox_xyxy=trk.bbox_xyxy,
                         )
                     )
@@ -333,9 +336,7 @@ class SuspiciousActivityAnalyzer:
                         )
                     )
 
-            if trk.object_class == "person" and zone_dwell >= settings.loiter_seconds_threshold and (
-                matched_zone is not None or trk.tortuosity >= 2.5
-            ):
+            if trk.object_class == "person" and zone_dwell >= settings.loiter_seconds_threshold and matched_zone is not None:
                 if self._can_emit(camera_code, trk.global_track_id, "LOITERING", ts):
                     events.append(
                         ActivityEvent(

@@ -1,12 +1,10 @@
-import base64
 from collections import Counter
 from datetime import datetime, timedelta, timezone
 from typing import List, Optional
-import httpx
 from sqlalchemy.orm import Session
 
-from app.ai.ollama_advisor import OllamaTacticalAdvisor, _downscale_jpeg_for_vlm
-from app.config import settings
+from app.ai.intelligence_engine import evaluate_real_vs_fake_and_distraction
+from app.ai.ollama_advisor import OllamaTacticalAdvisor
 from app.db.models import BehaviorObservation, Camera, Incident
 
 
@@ -30,6 +28,8 @@ def build_camera_analytics(
     camera_code: str,
     minutes: int = 30,
     live_summary_lines: Optional[List[str]] = None,
+    active_tracks: Optional[List[dict]] = None,
+    clean_jpeg: Optional[bytes] = None,
 ) -> dict:
     cam = db.query(Camera).filter(Camera.camera_code == camera_code).first()
     if not cam:
@@ -62,7 +62,6 @@ def build_camera_analytics(
     max_dwell = max((o.dwell_seconds for o in obs), default=0.0)
     risk_counts = Counter(i.risk_level for i in incidents)
 
-    # Build a plain-English summary of what happened on this camera
     if live_summary_lines:
         plain_summary = " ".join(live_summary_lines)
     elif obs:
@@ -70,23 +69,21 @@ def build_camera_analytics(
         readable_top = BEHAVIOR_READABLE.get(top_beh, top_beh.lower())
         extras = []
         if phone_sightings > 0:
-            extras.append("holding/using a mobile phone")
+            extras.append("holding/using a confirmed mobile phone")
         if bag_sightings > 0:
             extras.append("carrying a bag")
         extra_txt = (f" Also observed {', '.join(extras)}.") if extras else ""
         plain_summary = (
             f"Over the last {minutes} min on {cam.camera_code} ({cam.name}), "
             f"{len(unique_tracks)} person(s) were tracked for up to {max_dwell:.0f}s, "
-            f"mostly {readable_top}.{extra_txt} "
-            f"Recorded incidents: {len(incidents)}."
+            f"mostly {readable_top}.{extra_txt} Recorded incidents: {len(incidents)}."
         )
     else:
         plain_summary = f"No person activity recorded on {cam.camera_code} in the last {minutes} minutes. Area is clear."
 
-    # Deduplicate consecutive identical behavior observations into clean readable timeline steps
     timeline = []
     prev_sig = None
-    for o in obs[:50]:
+    for o in obs[:60]:
         sig = (o.global_track_id, o.behavior_label, o.has_phone, o.has_bag)
         if sig != prev_sig:
             beh_txt = BEHAVIOR_READABLE.get(o.behavior_label, o.behavior_label.lower())
@@ -105,8 +102,15 @@ def build_camera_analytics(
                 }
             )
             prev_sig = sig
-        if len(timeline) >= 15:
+        if len(timeline) >= 20:
             break
+
+    # Instant heuristic pre-intelligence even before calling Ollama
+    pre = evaluate_real_vs_fake_and_distraction(
+        tracks=active_tracks or [],
+        frame_bytes=clean_jpeg,
+        recent_timeline=timeline,
+    )
 
     return {
         "camera_code": cam.camera_code,
@@ -128,6 +132,25 @@ def build_camera_analytics(
             "total": len(incidents),
             "risk_breakdown": dict(risk_counts),
         },
+        "pre_assessment": {
+            "verdict": pre.verdict,
+            "real_risk_score": pre.real_risk_score,
+            "false_alarm_pct": pre.false_alarm_pct,
+            "distraction_pct": pre.distraction_pct,
+            "distraction_flags": pre.distraction_flags,
+            "recon_flags": pre.recon_flags,
+            "camera_integrity": (
+                {
+                    "status": pre.camera_integrity.status,
+                    "brightness": pre.camera_integrity.brightness,
+                    "blur_score": pre.camera_integrity.blur_score,
+                    "glare_pct": pre.camera_integrity.glare_pct,
+                    "note": pre.camera_integrity.note,
+                }
+                if pre.camera_integrity
+                else None
+            ),
+        },
         "timeline": timeline,
     }
 
@@ -136,51 +159,39 @@ async def generate_camera_report(
     db: Session,
     camera_code: str,
     advisor: OllamaTacticalAdvisor,
-    latest_jpeg: Optional[bytes],
+    clean_jpeg: Optional[bytes],
     live_summary_lines: Optional[List[str]] = None,
+    active_tracks: Optional[List[dict]] = None,
     minutes: int = 30,
+    mode: str = "fast",
 ) -> dict:
-    analytics = build_camera_analytics(db, camera_code, minutes=minutes, live_summary_lines=live_summary_lines)
-    status = await advisor.refresh_status()
-    model_used = "AEGIS Live Telemetry"
-    ai_scene_summary = ""
-
-    vision_model = status.get("vision_model")
-    text_model = status.get("text_model")
-
-    if status.get("online") and (vision_model or text_model):
-        try:
-            timeline_txt = "\n".join(f"- {t['sentence']}" for t in analytics["timeline"][:8]) or "- Area clear"
-            prompt = (
-                f"You are AEGIS Surveillance AI looking at {analytics['camera_code']} ({analytics['camera_name']}).\n"
-                f"Recent tracked activity:\n{timeline_txt}\n\n"
-                f"In 3 clear, plain-English sentences: (1) Describe what the person(s) in the camera image look like and what they are doing right now, "
-                f"(2) explain how they have been moving/behaving, and (3) state whether anything looks suspicious or normal."
-            )
-            payload = {
-                "model": vision_model if (vision_model and latest_jpeg) else (text_model or vision_model),
-                "stream": False,
-                "keep_alive": "10m",
-                "messages": [{"role": "user", "content": prompt}],
-                "options": {"temperature": 0.2, "num_predict": 200},
-            }
-            if vision_model and latest_jpeg:
-                small = _downscale_jpeg_for_vlm(latest_jpeg, settings.ollama_max_image_width)
-                payload["messages"][0]["images"] = [base64.b64encode(small).decode("ascii")]
-
-            async with httpx.AsyncClient(timeout=settings.ollama_timeout_sec) as client:
-                r = await client.post(f"{advisor.base_url}/api/chat", json=payload)
-                if r.status_code == 200:
-                    ai_scene_summary = r.json().get("message", {}).get("content", "").strip()
-                    model_used = payload["model"]
-        except Exception:
-            ai_scene_summary = ""
-
-    if not ai_scene_summary:
-        ai_scene_summary = analytics["plain_summary"]
-
+    analytics = build_camera_analytics(
+        db,
+        camera_code,
+        minutes=minutes,
+        live_summary_lines=live_summary_lines,
+        active_tracks=active_tracks,
+        clean_jpeg=clean_jpeg,
+    )
+    dossier, model_used = await advisor.analyze_deep(
+        camera_code=analytics["camera_code"],
+        camera_name=analytics["camera_name"],
+        zone_name="Active Field of View",
+        zone_sensitivity="OPEN_PERIMETER",
+        activity_type="",
+        risk_score=analytics["pre_assessment"]["real_risk_score"],
+        confidence=max((float(t.get("confidence", 0)) for t in (active_tracks or [])), default=0.7),
+        dwell_seconds=analytics["suspicious_indicators"]["max_dwell_seconds"],
+        cameras_count=max((len(t.get("cameras_visited", [])) for t in (active_tracks or [])), default=1),
+        description=analytics["plain_summary"],
+        tracks=active_tracks or [],
+        recent_timeline=analytics["timeline"],
+        keyframe_bytes=clean_jpeg,
+        mode=mode,
+    )
     return {
         **analytics,
         "ai_model_used": model_used,
-        "ai_scene_summary": ai_scene_summary,
+        "ai_scene_summary": dossier["behavior_and_intent"],
+        "intelligence": dossier,
     }

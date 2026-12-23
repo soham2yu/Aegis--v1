@@ -10,10 +10,15 @@
 2. **AI Object & Skeletal Pose Detection (`backend/app/ai/detector.py`):** Runs **YOLO11m** (`yolo11m.pt`) for high-accuracy detection (`person`, `car`, `truck`, `bus`, `motorcycle`, `bicycle`, `backpack`, `handbag`, `suitcase`, `knife`, `cell phone`) + **YOLO11s-Pose** (`yolo11s-pose.pt`, 17 COCO keypoints), accelerated via **Intel Iris Xe OpenVINO FP16 (`device="xpu"`)** with automatic PyTorch CPU fallback and low-light **CLAHE** enhancement + **Frigate-style Motion Gating**.
 3. **Tracking & Cross-Camera Re-ID (`backend/app/ai/tracker.py`):** Runs **DeepSORT** (`deep_sort_realtime`) with EMA keypoint smoothing, 5-frame posture majority voting, trajectory jitter filtering, and 132-dim HSV + spatial/geometric **Cross-Camera Re-Identification** (`GLB-P-...`, `GLB-V-...`).
 4. **Behavior & Activity Analysis (`backend/app/ai/activity_analyzer.py`):**
-   - **Postures & Kinematics:** `STANDING`, `WALKING`, `SPRINTING`, `LOITERING`, `PACING_ERRATIC`, `CROUCHING`, `HANDS_RAISED`, `HAND_RAISED`, `ARM_EXTENDED`, `LEANING_LOW`, `PERSON_DOWN`, `APPROACHING` / `MOVING_AWAY`, `LOOKING_LEFT` / `LOOKING_RIGHT`.
-   - **Tactical Threats:** `PERIMETER_BREACH`, `UNAUTHORIZED_ENTRY`, `UNATTENDED_OBJECT`, `PHONE_RECORDING_SUSPECTED` (including `hand_near_ear` geometry), `WEAPON_DETECTED`, `CROSS_CAMERA_EVASION`.
+   - **Postures & Kinematics:** `STANDING`, `WALKING`, `SPRINTING`, `LOITERING` *(restricted/monitored zones only)*, `PACING_ERRATIC`, `CROUCHING`, `HANDS_RAISED`, `HAND_RAISED`, `ARM_EXTENDED`, `LEANING_LOW`, `PERSON_DOWN` *(requires visible torso angle or lower-body keypoints — no false triggers on cropped head+shoulders webcams)*, `APPROACHING` / `MOVING_AWAY`, `LOOKING_LEFT` / `LOOKING_RIGHT`.
+   - **Tactical Threats:** `PERIMETER_BREACH`, `UNAUTHORIZED_ENTRY`, `UNATTENDED_OBJECT`, `PHONE_RECORDING_SUSPECTED` *(requires confirmed YOLO `cell phone` object, distinguished from unconfirmed `hand_near_ear`)*, `WEAPON_DETECTED`, `CROSS_CAMERA_EVASION`.
 5. **Risk Assessment (`backend/app/ai/risk_engine.py`):** Weighted multi-factor scoring (`0–100`) classifying incidents into **LOW** (<40), **MEDIUM** (40–69), or **HIGH** (≥70).
-6. **Free Local Multimodal AI (`backend/app/ai/ollama_advisor.py` & `backend/app/ai/report_generator.py`):** Uses **Ollama** (`qwen2.5vl:3b` single-pass Vision + SOP, with `qwen2.5:1.5b` / `llama3` & deterministic SOP fallback) for incident keyframe inspection, Duty Officer SOP briefs, and plain-English per-camera intelligence reports.
+6. **Deep Intelligence Engine & Hybrid Local Ollama AI (`backend/app/ai/intelligence_engine.py`, `backend/app/ai/ollama_advisor.py`, `backend/app/ai/report_generator.py`):**
+   - **Optical Integrity & Pre-Screener:** Computes brightness, Laplacian sharpness, glare %, and dark % (`CLEAR`, `LOW_LIGHT`, `BLURRED`, `OBSTRUCTED_DARK`, `OVEREXPOSED_GLARE`) and flags real threat vs benign/false alarm vs split-attention distraction/decoy vs left-right head-scanning reconnaissance.
+   - **Hybrid Local Ollama Modes (serialized via `asyncio.Semaphore(1)`):**
+     - **Fast Deep Intel (`mode="fast"`, default):** `qwen2.5:1.5b` (~1 GB RAM) with strict `format: "json"` on rich telemetry (**~20–24s** on CPU, reliable zero timeouts, anti-hallucination prompt).
+     - **Vision Pixel Scan (`mode="vision"`, on-demand):** `qwen2.5vl:3b` (~2.9 GB RAM) inspecting unannotated `_clean.jpg` frames (`180s` timeout, ~95s on CPU because `qwen2.5vl:3b` internally scales images to `1,063` tokens).
+   - **Interactive Q&A:** Duty Officers can ask follow-up questions about any live camera feed via `POST /api/reports/camera/{camera_code}/ask` in either Fast or Vision mode.
 7. **Real-Time Alerts & C2 Dashboard (`backend/app/alerts/alert_manager.py` & `frontend/`):** FastAPI + WebSockets (`/ws/live`) pushing live telemetry and alerts to the React + Vite + Tailwind C2 dashboard.
 8. **Database & Blockchain Evidence (`backend/app/db/` & `backend/app/blockchain/evidence_service.py` & `blockchain/`):** Primary **PostgreSQL** storage (with automatic local SQLite fallback) and **Hyperledger Fabric** Go smart contract + SHA-256 / Merkle Root / ECDSA P-256 tamper-verification vault.
 
@@ -36,7 +41,7 @@ Install these tools on your new laptop before running the project:
 ### Hardware Notes
 - **Minimum:** 8-core CPU, 16 GB RAM, 10 GB free SSD space, integrated webcam or external camera.
 - **Intel iGPU Acceleration (e.g., Intel Iris Xe / Arc):** Automatically enabled via `openvino` (`device="xpu"` FP16) — delivers **~3x–4x faster** YOLO11 inference (`~34–42 ms/frame`) without needing an NVIDIA GPU.
-- **16 GB RAM Tip:** Stick with `qwen2.5vl:3b` (~3 GB RAM) for Ollama Vision + SOP; avoid running `llama3` or `llava` simultaneously alongside 4 cameras on 16 GB RAM.
+- **16 GB RAM Tip:** AEGIS warms up `qwen2.5:1.5b` (~1 GB RAM) for fast deep telemetry intelligence and loads `qwen2.5vl:3b` (~2.9 GB RAM) only on demand for Vision Pixel Scans. Avoid running `llama3` or `llava` simultaneously alongside 4 cameras on 16 GB RAM.
 
 ---
 
@@ -56,8 +61,8 @@ Installed inside `.venv` (verified working on Python 3.14.5):
 ### C. Local AI Models (Ollama + YOLO Weights)
 1. **Ollama Models (run on the new laptop):**
    ```powershell
-   ollama pull qwen2.5vl:3b    # Primary Vision + Tactical SOP AI (~2.5-3 GB)
-   ollama pull qwen2.5:1.5b    # Lightweight text fallback (~1 GB)
+   ollama pull qwen2.5:1.5b    # Default Fast Deep Intel AI (~1 GB RAM, ~20-24s JSON dossier)
+   ollama pull qwen2.5vl:3b    # On-demand Vision Pixel Scan AI (~2.9 GB RAM, ~95s on CPU)
    ```
    *(Optional larger models if you have 32 GB+ RAM: `ollama pull llama3`, `ollama pull llava`)*
 2. **YOLO Models (auto-downloaded on first run, or copy `backend/*.pt` + `backend/*_openvino_model/`):**
@@ -92,22 +97,23 @@ Aegis - v1/
 │   │   │   ├── tracker.py                     # DeepSORT + EMA smoothing + Cross-Camera Re-ID
 │   │   │   ├── activity_analyzer.py           # Posture, movement, phone/weapon/zone anomaly engine
 │   │   │   ├── risk_engine.py                 # Weighted 0-100 risk scorer (LOW/MEDIUM/HIGH)
-│   │   │   ├── ollama_advisor.py              # Local Ollama Vision + SOP brief advisor
-│   │   │   └── report_generator.py            # Plain-English camera analytics & AI report generator
+│   │   │   ├── intelligence_engine.py         # Optical integrity + real vs fake vs distraction pre-screener
+│   │   │   ├── ollama_advisor.py              # Hybrid Fast (qwen2.5:1.5b) + Vision (qwen2.5vl:3b) AI & Q&A
+│   │   │   └── report_generator.py            # Deep camera intelligence dossier & timeline generator
 │   │   ├── alerts/
 │   │   │   └── alert_manager.py               # Real-time WebSocket alert hub & unit routing
 │   │   ├── blockchain/
 │   │   │   └── evidence_service.py            # SHA-256 + Merkle Root + ECDSA P-256 + Fabric gateway
 │   │   ├── cctv/
-│   │   │   └── stream_manager.py              # 24fps decoupled capture + AI threads + Phone/RTSP/Webcam
+│   │   │   └── stream_manager.py              # 24fps capture + clean frames + AI threads + Phone/RTSP/Webcam
 │   │   └── db/
-│   │       ├── database.py                    # PostgreSQL primary + SQLite fallback + webcam discovery
-│   │       ├── models.py                      # Camera, BehaviorObservation, Incident, Alert, EvidenceLedger
+│   │       ├── database.py                    # PostgreSQL + SQLite fallback + schema auto-migration + webcam discovery
+│   │       ├── models.py                      # Camera, BehaviorObservation, Incident (+ai_verdict/scores/json), Alert, EvidenceLedger
 │   │       └── schemas.py                     # Pydantic v2 API schemas
-│   ├── evidence_vault/                        # Captured keyframes, MP4 clips, ECDSA signing keys
+│   ├── evidence_vault/                        # Captured keyframes, _clean.jpg, MP4 clips, ECDSA signing keys
 │   ├── uploads/                               # Uploaded CCTV video files
 │   └── tests/
-│       └── test_aegis_pipeline.py             # 6 end-to-end pytest verification tests
+│       └── test_aegis_pipeline.py             # 7 end-to-end pytest verification tests
 ├── blockchain/
 │   ├── README.md                              # Hyperledger Fabric 2.5 deployment instructions
 │   └── chaincode/aegis-evidence/
@@ -123,9 +129,10 @@ Aegis - v1/
         └── components/
             ├── CameraGrid.jsx                 # Live video matrix, per-person telemetry, zone editor, cam wizard
             ├── AlertsPanel.jsx                # Radial Base Threat Condition gauge & live command alerts
-            ├── CameraReportsPanel.jsx         # Plain-English live summary, behavior chart & .MD/Print export
+            ├── CameraReportsPanel.jsx         # Deep intelligence reports, Fast/Vision selector, live AI Q&A & .MD export
+            ├── IntelligenceDossierCard.jsx    # Reusable verdict banner, 3-way risk bars, evidence & optical card
             ├── CrossCameraTracker.jsx         # Global track identities & cross-camera handoffs
-            ├── IncidentPanel.jsx              # Risk-filtered incident table, keyframe & replay modal
+            ├── IncidentPanel.jsx              # Risk-filtered table with AI Verdict badge, Fast AI/Vision Scan & replay modal
             └── BlockchainVault.jsx            # Ledger verification, tamper simulation & file hash check
 ```
 
@@ -143,9 +150,13 @@ Configured in `backend/app/config.py` (or via `backend/.env`):
 | `AEGIS_USE_OPENVINO_GPU` | `true` | Enables Intel Iris Xe / Arc OpenVINO FP16 acceleration when available |
 | `AEGIS_ENABLE_MOTION_GATING` | `true` | Skips redundant AI frames when scene is completely static |
 | `AEGIS_OLLAMA_BASE_URL` | `http://localhost:11434` | Local Ollama API endpoint |
-| `AEGIS_OLLAMA_VISION_MODEL` | `qwen2.5vl:3b` | Multimodal VLM for keyframe & live scene inspection |
-| `AEGIS_OLLAMA_TEXT_MODEL` | `qwen2.5:1.5b` | Text fallback LLM |
-| `AEGIS_OLLAMA_TIMEOUT_SEC` | `90.0` | Timeout allowing cold model load on 16 GB laptops |
+| `AEGIS_OLLAMA_VISION_MODEL` | `qwen2.5vl:3b` | On-demand multimodal VLM for pixel-level Vision Scan |
+| `AEGIS_OLLAMA_TEXT_MODEL` | `qwen2.5:1.5b` | Default Fast Deep Intel model warmed up at startup (~1 GB RAM) |
+| `AEGIS_OLLAMA_TIMEOUT_SEC` | `65.0` | Timeout for Fast Deep Intel (`qwen2.5:1.5b`) requests |
+| `AEGIS_OLLAMA_VISION_TIMEOUT_SEC` | `180.0` | Timeout for Vision Pixel Scan (`qwen2.5vl:3b`) requests |
+| `AEGIS_OLLAMA_MAX_IMAGE_WIDTH` | `512` | Clean frame resize width for VLM uploads |
+| `AEGIS_OLLAMA_NUM_PREDICT` | `440` | Max tokens for Fast Deep Intel JSON dossiers |
+| `AEGIS_OLLAMA_VISION_NUM_PREDICT` | `380` | Max tokens for Vision Pixel Scan JSON dossiers |
 | `AEGIS_FABRIC_MODE` | `hybrid` | `hybrid` (local ECDSA + Merkle chain) or `fabric-gateway` |
 | `AEGIS_FABRIC_GATEWAY_URL` | `""` | Optional live Hyperledger Fabric Gateway REST endpoint |
 
@@ -208,7 +219,7 @@ Run `.\start_aegis.ps1` (starts Ollama + Backend on port `8000` + Frontend on po
 ## 8. Key API Endpoints Reference
 - **System:** `GET /api/health`, `GET /api/stats/summary`
 - **Cameras & Zones:** `GET /api/cameras`, `GET /api/cameras/discover`, `POST /api/cameras/test-connection`, `POST /api/cameras`, `POST /api/cameras/upload-video`, `DELETE /api/cameras/{camera_code}`, `PUT /api/cameras/{camera_code}/zones`, `GET /api/cameras/{camera_code}/stream`
-- **Behavior & Reports:** `GET /api/reports/camera/{camera_code}`, `POST /api/reports/camera/{camera_code}/generate`
-- **Tracking & Incidents:** `GET /api/tracking/telemetry`, `GET /api/incidents`, `GET /api/incidents/{id}/replay`, `PATCH /api/incidents/{id}/status`, `POST /api/incidents/{id}/reanalyze`
+- **Behavior, Reports & Live AI Q&A:** `GET /api/reports/camera/{camera_code}`, `POST /api/reports/camera/{camera_code}/generate?minutes=30&mode=fast|vision`, `POST /api/reports/camera/{camera_code}/ask` *(body: `{"question": "...", "mode": "fast"|"vision"}`)*
+- **Tracking & Incidents:** `GET /api/tracking/telemetry`, `GET /api/incidents`, `GET /api/incidents/{id}/replay`, `PATCH /api/incidents/{id}/status`, `POST /api/incidents/{id}/reanalyze?mode=fast|vision`
 - **Alerts & WebSocket:** `GET /api/alerts`, `POST /api/alerts/{id}/acknowledge`, `WS /ws/live`, `WS /ws/ingest/{camera_code}`
 - **Blockchain:** `GET /api/blockchain/evidence`, `POST /api/blockchain/verify`, `POST /api/blockchain/verify-upload`

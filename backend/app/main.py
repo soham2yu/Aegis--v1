@@ -32,6 +32,7 @@ from app.db.schemas import (
     AlertOut,
     CameraCreate,
     CameraOut,
+    CameraQuestionRequest,
     CameraTestRequest,
     CameraZonesUpdate,
     EvidenceOut,
@@ -87,6 +88,8 @@ async def handle_detected_incident(
     risk: RiskAssessment,
     keyframe_bytes: bytes,
     recent_frames: list,
+    clean_bytes: bytes | None = None,
+    tracks_snap: list | None = None,
 ):
     incident_code = f"INC-{uuid.uuid4().hex[:8].upper()}"
     keyframe_path: Path | None = None
@@ -95,6 +98,9 @@ async def handle_detected_incident(
     if keyframe_bytes:
         keyframe_path = settings.evidence_dir / f"{incident_code}_keyframe.jpg"
         keyframe_path.write_bytes(keyframe_bytes)
+    if clean_bytes:
+        clean_path = settings.evidence_dir / f"{incident_code}_clean.jpg"
+        clean_path.write_bytes(clean_bytes)
     if recent_frames:
         clip_path = settings.evidence_dir / f"{incident_code}_clip.mp4"
         save_evidence_clip(recent_frames[-32:], clip_path, fps=8.0)
@@ -201,30 +207,55 @@ async def handle_detected_incident(
         },
     )
 
-    asyncio.create_task(_enrich_with_ollama(inc.id, event, risk, keyframe_bytes))
+    asyncio.create_task(_enrich_with_ollama(inc.id, event, risk, clean_bytes or keyframe_bytes, tracks_snap or []))
 
 
 async def _enrich_with_ollama(
     incident_id: int,
     event: ActivityEvent,
     risk: RiskAssessment,
-    keyframe_bytes: bytes,
+    analysis_bytes: bytes,
+    tracks_snap: list,
 ):
-    vision_txt, brief_txt, model_used = await ollama_advisor.analyze_incident(
-        camera_code=event.camera_code,
-        zone_name=event.zone_name,
-        activity_type=event.activity_type,
-        risk_level=risk.risk_level,
-        risk_score=risk.risk_score,
-        description=event.description,
-        keyframe_bytes=keyframe_bytes,
-    )
+    try:
+        vision_txt, brief_txt, model_used, dossier = await ollama_advisor.analyze_incident(
+            camera_code=event.camera_code,
+            zone_name=event.zone_name,
+            zone_sensitivity=event.zone_sensitivity,
+            activity_type=event.activity_type,
+            risk_level=risk.risk_level,
+            risk_score=risk.risk_score,
+            confidence=event.confidence,
+            dwell_seconds=event.dwell_seconds,
+            cameras_count=event.cameras_count,
+            description=event.description,
+            tracks=tracks_snap,
+            keyframe_bytes=analysis_bytes,
+            mode="fast",
+        )
+    except Exception as exc:
+        logger.exception("Incident %s enrichment failed: %s", incident_id, exc)
+        vision_txt = f"Automated enrichment encountered an error ({type(exc).__name__}); click Fast AI or Vision Scan to retry."
+        brief_txt = "Review keyframe and live feed manually."
+        model_used = "AEGIS-Intelligence-Engine (Fallback)"
+        dossier = {
+            "verdict": "NEEDS_VERIFICATION",
+            "real_risk_score": risk.risk_score,
+            "false_alarm_pct": 0,
+            "distraction_pct": 0,
+            "headline": f"Manual Review Advised for {event.camera_code}",
+        }
     with db_session() as db:
         inc = db.query(Incident).filter(Incident.id == incident_id).first()
         if inc:
             inc.ai_vision_analysis = vision_txt
             inc.ai_tactical_brief = brief_txt
             inc.ai_model_used = model_used
+            inc.ai_verdict = dossier.get("verdict", "NEEDS_VERIFICATION")
+            inc.ai_real_risk_score = dossier.get("real_risk_score", risk.risk_score)
+            inc.ai_false_alarm_pct = dossier.get("false_alarm_pct", 0)
+            inc.ai_distraction_pct = dossier.get("distraction_pct", 0)
+            inc.ai_intelligence_json = json.dumps(dossier)
             db.commit()
 
     await alert_hub.broadcast(
@@ -234,6 +265,11 @@ async def _enrich_with_ollama(
             "ai_vision_analysis": vision_txt,
             "ai_tactical_brief": brief_txt,
             "ai_model_used": model_used,
+            "ai_verdict": dossier.get("verdict"),
+            "ai_real_risk_score": dossier.get("real_risk_score"),
+            "ai_false_alarm_pct": dossier.get("false_alarm_pct"),
+            "ai_distraction_pct": dossier.get("distraction_pct"),
+            "ai_intelligence": dossier,
         },
     )
 
@@ -533,22 +569,58 @@ async def ingest_browser_camera_ws(ws: WebSocket, camera_code: str):
 @app.get("/api/reports/camera/{camera_code}")
 def get_camera_behavior_report_data(camera_code: str, minutes: int = 30, db: Session = Depends(get_db)):
     lines = pipeline_manager.get_live_summary_lines(camera_code) if pipeline_manager else []
+    tracks = pipeline_manager.get_active_tracks(camera_code) if pipeline_manager else []
+    clean_jpg = pipeline_manager.get_latest_clean_jpeg(camera_code) if pipeline_manager else None
     try:
-        return build_camera_analytics(db, camera_code, minutes=minutes, live_summary_lines=lines)
+        return build_camera_analytics(
+            db,
+            camera_code,
+            minutes=minutes,
+            live_summary_lines=lines,
+            active_tracks=tracks,
+            clean_jpeg=clean_jpg,
+        )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
 
 
 @app.post("/api/reports/camera/{camera_code}/generate")
-async def generate_camera_ai_report(camera_code: str, minutes: int = 30, db: Session = Depends(get_db)):
-    latest_jpg = pipeline_manager.get_latest_jpeg(camera_code) if pipeline_manager else None
+async def generate_camera_ai_report(camera_code: str, minutes: int = 30, mode: str = "fast", db: Session = Depends(get_db)):
+    clean_jpg = pipeline_manager.get_latest_clean_jpeg(camera_code) if pipeline_manager else None
     lines = pipeline_manager.get_live_summary_lines(camera_code) if pipeline_manager else []
+    tracks = pipeline_manager.get_active_tracks(camera_code) if pipeline_manager else []
     try:
         return await generate_camera_report(
-            db, camera_code, ollama_advisor, latest_jpg, live_summary_lines=lines, minutes=minutes
+            db,
+            camera_code,
+            ollama_advisor,
+            clean_jpg,
+            live_summary_lines=lines,
+            active_tracks=tracks,
+            minutes=minutes,
+            mode=mode,
         )
     except ValueError as exc:
         raise HTTPException(status_code=404, detail=str(exc))
+
+
+@app.post("/api/reports/camera/{camera_code}/ask")
+async def ask_camera_live_ai(camera_code: str, req: CameraQuestionRequest, db: Session = Depends(get_db)):
+    clean_jpg = pipeline_manager.get_latest_clean_jpeg(camera_code) if pipeline_manager else None
+    tracks = pipeline_manager.get_active_tracks(camera_code) if pipeline_manager else []
+    lines = pipeline_manager.get_live_summary_lines(camera_code) if pipeline_manager else []
+    try:
+        analytics = build_camera_analytics(db, camera_code, minutes=30, live_summary_lines=lines, active_tracks=tracks, clean_jpeg=clean_jpg)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    return await ollama_advisor.ask_live_question(
+        camera_code=camera_code,
+        question=req.question,
+        clean_frame_bytes=clean_jpg,
+        tracks=tracks,
+        recent_timeline=analytics.get("timeline", []),
+        mode=req.mode,
+    )
 
 
 @app.get("/api/tracking/telemetry")
@@ -582,6 +654,11 @@ def list_incidents(risk_level: str | None = None, camera_code: str | None = None
             ai_vision_analysis=r.ai_vision_analysis,
             ai_tactical_brief=r.ai_tactical_brief,
             ai_model_used=r.ai_model_used,
+            ai_verdict=r.ai_verdict or "NEEDS_VERIFICATION",
+            ai_real_risk_score=r.ai_real_risk_score if r.ai_real_risk_score is not None else r.risk_score,
+            ai_false_alarm_pct=r.ai_false_alarm_pct or 0,
+            ai_distraction_pct=r.ai_distraction_pct or 0,
+            ai_intelligence=json.loads(r.ai_intelligence_json) if r.ai_intelligence_json else None,
             status=r.status,
             acknowledged_by=r.acknowledged_by,
             keyframe_url=f"/evidence/{r.keyframe_path}" if r.keyframe_path else None,
@@ -633,34 +710,50 @@ def update_incident_status(incident_id: int, payload: IncidentStatusUpdate, db: 
 
 
 @app.post("/api/incidents/{incident_id}/reanalyze")
-async def reanalyze_incident_with_ollama(incident_id: int, db: Session = Depends(get_db)):
+async def reanalyze_incident_with_ollama(incident_id: int, mode: str = "fast", db: Session = Depends(get_db)):
     inc = db.query(Incident).filter(Incident.id == incident_id).first()
     if not inc:
         raise HTTPException(status_code=404, detail="Incident not found")
     kf_bytes = None
     if inc.keyframe_path:
-        p = settings.evidence_dir / inc.keyframe_path
-        if p.exists():
-            kf_bytes = p.read_bytes()
+        clean_name = inc.keyframe_path.replace("_keyframe.jpg", "_clean.jpg")
+        p_clean = settings.evidence_dir / clean_name
+        p_kf = settings.evidence_dir / inc.keyframe_path
+        if p_clean.exists():
+            kf_bytes = p_clean.read_bytes()
+        elif p_kf.exists():
+            kf_bytes = p_kf.read_bytes()
 
-    vision_txt, brief_txt, model_used = await ollama_advisor.analyze_incident(
+    vision_txt, brief_txt, model_used, dossier = await ollama_advisor.analyze_incident(
         camera_code=inc.camera_code,
         zone_name=inc.zone_name,
         activity_type=inc.activity_type,
         risk_level=inc.risk_level,
         risk_score=inc.risk_score,
+        confidence=inc.confidence,
         description=inc.description,
         keyframe_bytes=kf_bytes,
+        mode=mode,
     )
     inc.ai_vision_analysis = vision_txt
     inc.ai_tactical_brief = brief_txt
     inc.ai_model_used = model_used
+    inc.ai_verdict = dossier.get("verdict", "NEEDS_VERIFICATION")
+    inc.ai_real_risk_score = dossier.get("real_risk_score", inc.risk_score)
+    inc.ai_false_alarm_pct = dossier.get("false_alarm_pct", 0)
+    inc.ai_distraction_pct = dossier.get("distraction_pct", 0)
+    inc.ai_intelligence_json = json.dumps(dossier)
     db.commit()
     return {
         "incident_id": inc.id,
         "ai_vision_analysis": vision_txt,
         "ai_tactical_brief": brief_txt,
         "ai_model_used": model_used,
+        "ai_verdict": inc.ai_verdict,
+        "ai_real_risk_score": inc.ai_real_risk_score,
+        "ai_false_alarm_pct": inc.ai_false_alarm_pct,
+        "ai_distraction_pct": inc.ai_distraction_pct,
+        "ai_intelligence": dossier,
     }
 
 

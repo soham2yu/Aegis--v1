@@ -180,6 +180,7 @@ class CameraWorkerState:
     live_summary: str = "Area clear. Monitoring camera feed..."
     live_summary_lines: List[str] = field(default_factory=list)
     latest_jpeg: Optional[bytes] = None
+    latest_clean_jpeg: Optional[bytes] = None
     frame_seq: int = 0
     raw_frame: Optional[np.ndarray] = None
     raw_seq: int = 0
@@ -359,6 +360,11 @@ class CctvPipelineManager:
                 tracks_snap = list(worker.latest_track_states)
                 ev_snap = list(worker.latest_events) if (now_ts - worker.latest_events_ts) < 2.5 else []
 
+            # Store clean unannotated frame for Ollama Vision AI (no drawn boxes/skeleton blocking faces or hands!)
+            ok_clean, buf_clean = cv2.imencode(".jpg", frame, [int(cv2.IMWRITE_JPEG_QUALITY), 88])
+            if ok_clean:
+                worker.latest_clean_jpeg = buf_clean.tobytes()
+
             annotated = self._annotate_frame(frame, worker, tracks_snap, ev_snap)
             worker.frame_buffer.append(annotated)
 
@@ -448,7 +454,10 @@ class CctvPipelineManager:
                     "movement_dir": t.movement_dir,
                     "behavior_label": t.behavior_label,
                     "has_phone": t.has_phone,
+                    "has_phone_object": t.has_phone_object,
+                    "hand_near_ear": t.hand_near_ear,
                     "has_bag": t.has_bag,
+                    "has_weapon": t.has_weapon,
                     "zone_name": t.zone_name,
                     "dwell_seconds": round(t.dwell_seconds, 1),
                     "speed_norm": round(t.speed_norm, 3),
@@ -482,10 +491,12 @@ class CctvPipelineManager:
             if events and self.loop is not None:
                 recent_frames = list(worker.frame_buffer)
                 keyframe_bytes = worker.latest_jpeg or b""
+                clean_bytes = worker.latest_clean_jpeg or keyframe_bytes
+                tracks_snap_ai = list(worker.active_tracks)
                 for ev in events:
                     risk = assess_risk(ev)
                     asyncio.run_coroutine_threadsafe(
-                        self.on_incident_callback(ev, risk, keyframe_bytes, recent_frames),
+                        self.on_incident_callback(ev, risk, keyframe_bytes, recent_frames, clean_bytes, tracks_snap_ai),
                         self.loop,
                     )
 
@@ -587,6 +598,14 @@ class CctvPipelineManager:
     def get_latest_jpeg(self, camera_code: str) -> Optional[bytes]:
         w = self.workers.get(camera_code)
         return w.latest_jpeg if w else None
+
+    def get_latest_clean_jpeg(self, camera_code: str) -> Optional[bytes]:
+        w = self.workers.get(camera_code)
+        return (w.latest_clean_jpeg or w.latest_jpeg) if w else None
+
+    def get_active_tracks(self, camera_code: str) -> List[dict]:
+        w = self.workers.get(camera_code)
+        return list(w.active_tracks) if w else []
 
     def get_frame_with_seq(self, camera_code: str) -> Tuple[Optional[bytes], int]:
         w = self.workers.get(camera_code)

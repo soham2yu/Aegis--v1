@@ -26,13 +26,16 @@ class Settings(BaseSettings):
     enable_pose_behavior: bool = True
     enable_motion_gating: bool = True
 
-    # Ollama Free Local AI (Vision + Tactical Reports)
+    # Ollama Free Local AI (Vision + Deep Tactical Intelligence)
     ollama_base_url: str = "http://localhost:11434"
     ollama_vision_model: str = "qwen2.5vl:3b"
     ollama_text_model: str = "qwen2.5:1.5b"
     ollama_fallback_text_model: str = "llama3:latest"
-    ollama_timeout_sec: float = 90.0
-    ollama_max_image_width: int = 480
+    ollama_timeout_sec: float = 65.0
+    ollama_vision_timeout_sec: float = 180.0
+    ollama_max_image_width: int = 512
+    ollama_num_predict: int = 440
+    ollama_vision_num_predict: int = 380
 
     # Behavioral Analysis Thresholds
     loiter_seconds_threshold: float = 10.0

@@ -34,6 +34,7 @@ class TrackState:
     keypoints: Optional[np.ndarray] = None
     baseline_shoulder_y: Optional[float] = None
     has_phone: bool = False
+    has_phone_object: bool = False
     has_bag: bool = False
     has_weapon: bool = False
     cameras_visited: List[str] = field(default_factory=list)

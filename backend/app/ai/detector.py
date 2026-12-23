@@ -93,16 +93,17 @@ def classify_pose_posture(
                     hand_near_ear = True
                     break
 
-    # 1. Fallen / Person Down
+    # 1. Fallen / Person Down (require visible torso angle or full-body horizontal box; never trigger on cropped webcam head+shoulders)
     if has_shoulders and has_hips:
         sh_mid = ((kpts[5][0] + kpts[6][0]) * 0.5, (kpts[5][1] + kpts[6][1]) * 0.5)
         hp_mid = ((kpts[11][0] + kpts[12][0]) * 0.5, (kpts[11][1] + kpts[12][1]) * 0.5)
         dx = abs(sh_mid[0] - hp_mid[0])
         dy = abs(sh_mid[1] - hp_mid[1])
         torso_angle_deg = math.degrees(math.atan2(dy, max(1.0, dx)))
-        if torso_angle_deg < 32.0 and (bw / bh) > 1.15:
+        if torso_angle_deg < 32.0 and (bw / bh) > 1.18:
             return "PERSON_DOWN", head_yaw, hand_near_ear
-    elif (bw / bh) > 1.48 and not (valid(9) or valid(10)):
+    elif (valid(13) or valid(14) or valid(15) or valid(16)) and (bw / bh) > 1.65:
+        # Only fall back to aspect ratio when lower body keypoints are actually visible
         return "PERSON_DOWN", head_yaw, hand_near_ear
 
     # 2. Wrists raised above shoulders / nose (surrender / signaling / waving)

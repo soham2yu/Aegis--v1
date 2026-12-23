@@ -89,8 +89,31 @@ def discover_local_webcams(max_indices: int = 3) -> List[dict]:
     return found
 
 
+def _migrate_incident_columns():
+    """Safely adds deep-intelligence columns to existing SQLite/PostgreSQL incidents tables."""
+    new_cols = [
+        ("ai_verdict", "VARCHAR(40) DEFAULT 'NEEDS_VERIFICATION'"),
+        ("ai_real_risk_score", "INTEGER DEFAULT 0"),
+        ("ai_false_alarm_pct", "INTEGER DEFAULT 0"),
+        ("ai_distraction_pct", "INTEGER DEFAULT 0"),
+        ("ai_intelligence_json", "TEXT"),
+    ]
+    from sqlalchemy import inspect
+
+    insp = inspect(engine)
+    if "incidents" not in insp.get_table_names():
+        return
+    existing = {c["name"] for c in insp.get_columns("incidents")}
+    with engine.begin() as conn:
+        for col_name, col_type in new_cols:
+            if col_name not in existing:
+                conn.execute(text(f"ALTER TABLE incidents ADD COLUMN {col_name} {col_type}"))
+                logger.info("Migrated incidents table: added column %s.", col_name)
+
+
 def init_db():
     Base.metadata.create_all(bind=engine)
+    _migrate_incident_columns()
     with db_session() as db:
         # Purge any legacy simulated/fake cameras from earlier prototypes
         fake_cams = db.query(Camera).filter(Camera.source_type == "simulated").all()

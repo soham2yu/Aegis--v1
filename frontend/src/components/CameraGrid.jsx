@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiDelete, apiGet, apiPost, apiPut, apiUploadForm } from '../api';
+import IntelligenceDossierCard from './IntelligenceDossierCard';
 
 const SOURCE_TABS = [
   { id: 'webcam', label: 'Laptop / USB Cam', icon: Laptop },
@@ -166,18 +167,20 @@ const CameraCard = React.memo(function CameraCard({
             className="shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50 transition"
           >
             <BrainCircuit className={`w-3.5 h-3.5 ${visionLoading ? 'animate-spin' : ''}`} />
-            {visionLoading ? 'Inspecting...' : 'Ollama Explain'}
+            {visionLoading ? 'Deep Analysis...' : 'Deep AI Check'}
           </button>
         </div>
 
-        {visionNote && (
+        {visionNote?.dossier ? (
+          <IntelligenceDossierCard dossier={visionNote.dossier} modelUsed={visionNote.model} compact />
+        ) : visionNote ? (
           <div className="rounded-xl border border-cyan-500/35 bg-cyan-950/25 px-3.5 py-2.5 text-xs text-cyan-50 leading-relaxed">
             <div className="text-[10px] font-mono uppercase tracking-wider text-cyan-300 font-semibold mb-1">
               Ollama Vision Assessment ({visionNote.model})
             </div>
             {visionNote.text}
           </div>
-        )}
+        ) : null}
 
         {/* Per-Person Behavioral Telemetry Cards */}
         {personTracks.length > 0 && (
@@ -229,7 +232,7 @@ const CameraCard = React.memo(function CameraCard({
                     {t.dwell_seconds}s in view
                   </div>
                   <div className="truncate text-right text-slate-400">
-                    {t.has_phone ? '📱 Phone' : t.has_bag ? '🎒 Bag' : t.zone_name || 'Open View'}
+                    {t.has_phone_object ? '📱 Phone' : t.hand_near_ear ? '✋ Hand/Face' : t.has_bag ? '🎒 Bag' : t.zone_name || 'Open View'}
                   </div>
                 </div>
               </div>
@@ -289,7 +292,7 @@ export default function CameraGrid({ cameras, telemetry, onCameraChanged, onOpen
       const res = await apiPost(`/api/reports/camera/${cameraCode}/generate?minutes=15`, {});
       setVisionNotes((p) => ({
         ...p,
-        [cameraCode]: { model: res.ai_model_used, text: res.ai_scene_summary },
+        [cameraCode]: { model: res.ai_model_used, text: res.ai_scene_summary, dossier: res.intelligence },
       }));
     } catch (err) {
       onToast(`Ollama Vision error: ${err.message}`, true);

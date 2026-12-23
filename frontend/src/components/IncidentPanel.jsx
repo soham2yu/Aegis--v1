@@ -9,6 +9,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiPatch, apiPost } from '../api';
+import IntelligenceDossierCard, { VERDICT_META } from './IntelligenceDossierCard';
 
 const RISK_BADGE = {
   HIGH: 'bg-red-500/20 text-red-300 border-red-500/40',
@@ -42,10 +43,10 @@ export default function IncidentPanel({ incidents, onRefresh, onSelectEvidence, 
     }
   };
 
-  const handleReanalyze = async (id) => {
+  const handleReanalyze = async (id, mode = 'fast') => {
     setReanalyzing(true);
     try {
-      const res = await apiPost(`/api/incidents/${id}/reanalyze`, {});
+      const res = await apiPost(`/api/incidents/${id}/reanalyze?mode=${mode}`, {});
       onRefresh();
       setSelected((prev) =>
         prev && prev.id === id
@@ -54,6 +55,11 @@ export default function IncidentPanel({ incidents, onRefresh, onSelectEvidence, 
               ai_vision_analysis: res.ai_vision_analysis,
               ai_tactical_brief: res.ai_tactical_brief,
               ai_model_used: res.ai_model_used,
+              ai_verdict: res.ai_verdict,
+              ai_real_risk_score: res.ai_real_risk_score,
+              ai_false_alarm_pct: res.ai_false_alarm_pct,
+              ai_distraction_pct: res.ai_distraction_pct,
+              ai_intelligence: res.ai_intelligence,
             }
           : prev
       );
@@ -105,7 +111,7 @@ export default function IncidentPanel({ incidents, onRefresh, onSelectEvidence, 
               <th className="px-4 py-3">Track / Class</th>
               <th className="px-4 py-3">Activity</th>
               <th className="px-4 py-3">Risk</th>
-              <th className="px-4 py-3">Ollama AI Model</th>
+              <th className="px-4 py-3">AI Verdict</th>
               <th className="px-4 py-3">Status</th>
               <th className="px-4 py-3">Evidence</th>
             </tr>
@@ -152,8 +158,15 @@ export default function IncidentPanel({ incidents, onRefresh, onSelectEvidence, 
                       {inc.risk_level} ({inc.risk_score})
                     </span>
                   </td>
-                  <td className="px-4 py-3 text-[11px] text-cyan-300 font-mono">
-                    {inc.ai_model_used || 'pending'}
+                  <td className="px-4 py-3">
+                    {(() => {
+                      const vm = VERDICT_META[inc.ai_verdict] || VERDICT_META.NEEDS_VERIFICATION;
+                      return (
+                        <span className={`inline-flex items-center gap-1 rounded border px-2 py-0.5 text-[10px] font-mono font-bold ${vm.badge}`}>
+                          {vm.label}
+                        </span>
+                      );
+                    })()}
                   </td>
                   <td className="px-4 py-3 font-mono text-[11px] text-slate-300">{inc.status}</td>
                   <td className="px-4 py-3">
@@ -242,32 +255,48 @@ export default function IncidentPanel({ incidents, onRefresh, onSelectEvidence, 
                   </div>
                 </div>
 
-                <div className="rounded-xl border border-cyan-500/30 bg-cyan-950/20 p-4 space-y-2.5 text-xs">
+                <div className="space-y-3">
                   <div className="flex items-center justify-between">
                     <div className="flex items-center gap-1.5 font-semibold text-cyan-300 uppercase tracking-wider text-[11px]">
-                      <BrainCircuit className="w-4 h-4" /> Ollama Free Local AI ({selected.ai_model_used})
+                      <BrainCircuit className="w-4 h-4" /> Deep AI Intelligence ({selected.ai_model_used})
                     </div>
-                    <button
-                      disabled={reanalyzing}
-                      onClick={() => handleReanalyze(selected.id)}
-                      className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/15 px-2 py-1 text-[11px] text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50"
-                    >
-                      <RefreshCw className={`w-3 h-3 ${reanalyzing ? 'animate-spin' : ''}`} />
-                      Re-Analyze
-                    </button>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        disabled={reanalyzing}
+                        onClick={() => handleReanalyze(selected.id, 'fast')}
+                        className="inline-flex items-center gap-1 rounded border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1 text-[11px] text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50"
+                      >
+                        <RefreshCw className={`w-3 h-3 ${reanalyzing ? 'animate-spin' : ''}`} />
+                        Fast AI
+                      </button>
+                      <button
+                        disabled={reanalyzing}
+                        onClick={() => handleReanalyze(selected.id, 'vision')}
+                        title="Inspect raw keyframe pixels with qwen2.5vl:3b (~95s on CPU)"
+                        className="inline-flex items-center gap-1 rounded border border-emerald-500/40 bg-emerald-500/15 px-2.5 py-1 text-[11px] text-emerald-200 hover:bg-emerald-500/25 disabled:opacity-50"
+                      >
+                        Vision Scan
+                      </button>
+                    </div>
                   </div>
-                  <div>
-                    <div className="text-[11px] font-semibold text-slate-300 mb-1">Vision Inspection:</div>
-                    <p className="text-slate-200 leading-relaxed whitespace-pre-line">
-                      {selected.ai_vision_analysis}
-                    </p>
-                  </div>
-                  <div>
-                    <div className="text-[11px] font-semibold text-slate-300 mb-1">Duty Officer SOP Brief:</div>
-                    <p className="text-slate-200 leading-relaxed whitespace-pre-line">
-                      {selected.ai_tactical_brief}
-                    </p>
-                  </div>
+                  {selected.ai_intelligence ? (
+                    <IntelligenceDossierCard
+                      dossier={selected.ai_intelligence}
+                      modelUsed={selected.ai_model_used}
+                      compact
+                    />
+                  ) : (
+                    <div className="rounded-xl border border-cyan-500/30 bg-cyan-950/20 p-4 space-y-2.5 text-xs">
+                      <div>
+                        <div className="text-[11px] font-semibold text-slate-300 mb-1">Vision Inspection:</div>
+                        <p className="text-slate-200 leading-relaxed whitespace-pre-line">{selected.ai_vision_analysis}</p>
+                      </div>
+                      <div>
+                        <div className="text-[11px] font-semibold text-slate-300 mb-1">Duty Officer SOP Brief:</div>
+                        <p className="text-slate-200 leading-relaxed whitespace-pre-line">{selected.ai_tactical_brief}</p>
+                      </div>
+                    </div>
+                  )}
                 </div>
 
                 <div className="flex flex-wrap gap-2">

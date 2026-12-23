@@ -3,15 +3,17 @@
 AEGIS converts existing CCTV cameras into an intelligent AI surveillance & Command-and-Control (C2) system for monitoring military bases, restricted areas, and sensitive installations.
 
 ## End-to-End Architecture
-`CCTV Cameras (RTSP / Webcam / Video / Synthetic)` → `YOLOv8 + Night-CLAHE Detection` → `DeepSORT + Cross-Camera Re-ID` → `Suspicious Activity Analysis` → `Risk Assessment (LOW / MEDIUM / HIGH)` → `Real-Time Alerts (WebSocket)` → `React Tactical Dashboard + Ollama Vision/LLM + Hyperledger Fabric Evidence Ledger`
+`Real Cameras (Laptop/USB Webcam / Phone IP / RTSP CCTV / Video Upload)` → `YOLO11m + YOLO11s-Pose (OpenVINO FP16 GPU + Night-CLAHE)` → `DeepSORT + Cross-Camera Re-ID` → `Behavior & Optical Integrity Engine` → `Deep Intelligence (Real Risk vs Fake Alarm vs Distraction)` → `Real-Time Alerts (WebSocket)` → `React Tactical C2 Dashboard + Hybrid Ollama AI + Hyperledger Fabric Evidence Ledger`
 
 ## Technology Stack
-- **AI & Computer Vision**: Python, **YOLOv8** (`ultralytics`), **OpenCV** (CLAHE low-light enhancement + polygon zone analytics), **DeepSORT** (`deep-sort-realtime`) + 132-dim HSV/spatial Cross-Camera Re-ID
-- **Free Local GenAI / Vision AI**: **Ollama** (`qwen2.5vl:3b` / `llava` multimodal keyframe inspection + `qwen2.5:1.5b` / `llama3` tactical SOP brief generation) with deterministic SOP fallback
-- **Backend & Real-Time Alerts**: **FastAPI**, Uvicorn, WebSockets (`/ws/live`), MJPEG Live Streams
-- **Database**: **PostgreSQL** (`SQLAlchemy` + `psycopg2`/`asyncpg`, with automatic SQLite fallback if local PostgreSQL isn't running)
-- **Frontend Dashboard**: **React**, Vite, Tailwind CSS
+- **AI & Computer Vision**: Python, **YOLO11m** + **YOLO11s-Pose** (`ultralytics`, **OpenVINO FP16** Intel Iris Xe GPU acceleration), **OpenCV** (CLAHE low-light enhancement, optical glare/blur/obstruction checks, polygon zones), **DeepSORT** (`deep-sort-realtime`) + 132-dim HSV/spatial Cross-Camera Re-ID
+- **Deep Intelligence & Free Local AI**: **Ollama** Hybrid Pipeline — **`qwen2.5:1.5b`** (default Fast Deep Intel, ~20–24s structured JSON dossiers & live Q&A) + **`qwen2.5vl:3b`** (on-demand Vision Pixel Scan on unannotated frames) with real-vs-fake / distraction / reconnaissance pre-screening and deterministic fallback
+- **Backend & Real-Time Alerts**: **FastAPI**, Uvicorn, WebSockets (`/ws/live`, `/ws/ingest/{camera_code}`), MJPEG Live Streams
+- **Database**: **PostgreSQL** (`SQLAlchemy` + `psycopg2`/`asyncpg`, automatic SQLite fallback & column auto-migration)
+- **Frontend Dashboard**: **React 19**, Vite, Tailwind CSS
 - **Blockchain Security**: **Hyperledger Fabric** Go Smart Contract (`blockchain/chaincode/aegis-evidence/evidence_contract.go`) + SHA-256 / Merkle Root / ECDSA P-256 Evidence Vault (`backend/app/blockchain/evidence_service.py`)
+
+See [AEGIS_COMPLETE_GUIDE_AND_REQUIREMENTS.md](./AEGIS_COMPLETE_GUIDE_AND_REQUIREMENTS.md) for the complete requirements, migration guide, environment variables, and API reference.
 
 ## Quick Start (Windows PowerShell)
 ```powershell

@@ -133,7 +133,10 @@ export default function App() {
             </span>
             <span className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900/90 px-3 py-1.5 text-slate-300">
               <Activity className="w-3.5 h-3.5 text-cyan-400" />
-              Ollama: {health?.ollama?.online ? health.ollama.vision_model || 'ONLINE' : 'Standby'}
+              Ollama:{' '}
+              {health?.ollama?.online
+                ? [health.ollama.text_model, health.ollama.vision_model].filter(Boolean).join(' + ') || 'ONLINE'
+                : 'Standby'}
             </span>
             <span className="inline-flex items-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900/90 px-3 py-1.5 text-slate-300">
               <Database className="w-3.5 h-3.5 text-amber-400" />

@@ -64,6 +64,11 @@ class IncidentOut(BaseModel):
     ai_vision_analysis: Optional[str] = None
     ai_tactical_brief: Optional[str] = None
     ai_model_used: Optional[str] = None
+    ai_verdict: Optional[str] = "NEEDS_VERIFICATION"
+    ai_real_risk_score: Optional[int] = 0
+    ai_false_alarm_pct: Optional[int] = 0
+    ai_distraction_pct: Optional[int] = 0
+    ai_intelligence: Optional[dict[str, Any]] = None
     status: str
     acknowledged_by: Optional[str] = None
     keyframe_url: Optional[str] = None
@@ -122,3 +127,8 @@ class EvidenceVerifyRequest(BaseModel):
     evidence_id: str
     simulate_tamper: bool = False
     custom_video_sha256: Optional[str] = None
+
+
+class CameraQuestionRequest(BaseModel):
+    question: str = Field(min_length=2, max_length=500)
+    mode: str = Field(default="fast", pattern="^(fast|vision)$")
