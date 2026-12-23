@@ -110,6 +110,7 @@ def build_camera_analytics(
         tracks=active_tracks or [],
         frame_bytes=clean_jpeg,
         recent_timeline=timeline,
+        camera_code=camera_code,
     )
 
     return {
@@ -137,6 +138,8 @@ def build_camera_analytics(
             "real_risk_score": pre.real_risk_score,
             "false_alarm_pct": pre.false_alarm_pct,
             "distraction_pct": pre.distraction_pct,
+            "scene_anomaly_score": pre.scene_anomaly_score,
+            "threat_chains": pre.threat_chains,
             "distraction_flags": pre.distraction_flags,
             "recon_flags": pre.recon_flags,
             "camera_integrity": (

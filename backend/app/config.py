@@ -15,13 +15,14 @@ class Settings(BaseSettings):
     database_url: str = "postgresql+psycopg2://aegis:aegis_secure_password@localhost:5432/aegis_surveillance"
     sqlite_fallback_url: str = f"sqlite:///{(BASE_DIR / 'aegis_local.db').as_posix()}"
 
-    # AI / Computer Vision (YOLO11m + YOLO11s-Pose accelerated via Intel Iris Xe OpenVINO GPU)
+    # AI / Computer Vision (CUDA FP16 on NVIDIA GPU -> OpenVINO GPU -> PyTorch CPU)
     yolo_model: str = "yolo11m.pt"
     yolo_pose_model: str = "yolo11s-pose.pt"
-    yolo_confidence: float = 0.35
+    yolo_confidence: float = 0.34
     yolo_iou: float = 0.45
-    yolo_imgsz: int = 480
+    yolo_imgsz: int = 640
     yolo_pose_imgsz: int = 640
+    use_cuda: bool = True
     use_openvino_gpu: bool = True
     enable_pose_behavior: bool = True
     enable_motion_gating: bool = True
@@ -41,8 +42,23 @@ class Settings(BaseSettings):
     loiter_seconds_threshold: float = 10.0
     unattended_seconds_threshold: float = 6.0
     unattended_owner_distance_norm: float = 0.18
-    sprint_speed_norm_threshold: float = 0.22
-    alert_cooldown_seconds: float = 12.0
+    sprint_speed_norm_threshold: float = 0.30
+    crowd_min_count: int = 3
+    crowd_radius_norm: float = 0.22
+    crowd_seconds_threshold: float = 3.5
+    altercation_dist_norm: float = 0.16
+    altercation_wrist_speed_threshold: float = 1.65
+    tailgate_window_seconds: float = 3.5
+    recon_scan_transitions: int = 3
+    rapid_collapse_drop_norm: float = 0.22
+    tamper_seconds_threshold: float = 5.0
+    freeze_seconds_threshold: float = 6.0
+    theft_displacement_norm: float = 0.13
+    pickpocket_dist_norm: float = 0.14
+    enable_openvocab_threats: bool = True
+    openvocab_interval_seconds: float = 2.0
+    openvocab_conf_threshold: float = 0.42
+    alert_cooldown_seconds: float = 15.0
     behavior_log_interval_seconds: float = 2.0
 
     # Hyperledger Fabric / Evidence Vault

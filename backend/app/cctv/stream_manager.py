@@ -20,7 +20,11 @@ from app.ai.activity_analyzer import (
     SuspiciousActivityAnalyzer,
     describe_track_plain_english,
 )
+from app.ai.context_agent import get_shift_context
 from app.ai.detector import SKELETON_EDGES, Detection, YoloDetector
+from app.ai.feedback_learner import global_feedback_learner
+from app.ai.heatmap_engine import global_heatmap_engine
+from app.ai.intelligence_engine import analyze_camera_integrity
 from app.ai.risk_engine import assess_risk
 from app.ai.tracker import CameraTracker, CrossCameraReID, TrackState
 from app.config import settings
@@ -176,6 +180,8 @@ class CameraWorkerState:
     current_fps: float = 0.0
     ai_fps: float = 0.0
     night_mode: bool = False
+    camera_integrity_status: str = "CLEAR"
+    camera_integrity_note: str = ""
     active_tracks: List[dict] = field(default_factory=list)
     live_summary: str = "Area clear. Monitoring camera feed..."
     live_summary_lines: List[str] = field(default_factory=list)
@@ -394,6 +400,10 @@ class CctvPipelineManager:
         ai_timer = time.time()
         prev_gray_small: Optional[np.ndarray] = None
         last_ai_run_ts = 0.0
+        last_integrity_ts = 0.0
+        tamper_start_ts: Optional[float] = None
+        freeze_start_ts: Optional[float] = None
+        last_freeze_gray: Optional[np.ndarray] = None
 
         while not self._stop_flags.get(camera_code, True):
             with worker.state_lock:
@@ -409,9 +419,74 @@ class CctvPipelineManager:
 
             now_ts = time.time()
 
+            # Live optical integrity & camera freeze monitoring (every ~1.5s)
+            extra_events: List[ActivityEvent] = []
+            if (now_ts - last_integrity_ts) >= 1.5:
+                last_integrity_ts = now_ts
+                clean_jpg = worker.latest_clean_jpeg
+                cam_int = analyze_camera_integrity(clean_jpg) if clean_jpg else None
+                cur_gray_tiny = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (80, 45))
+                if worker.source_type != "video_file" and last_freeze_gray is not None:
+                    frame_diff = float(np.mean(cv2.absdiff(cur_gray_tiny, last_freeze_gray)))
+                    if frame_diff < 0.12:
+                        freeze_start_ts = freeze_start_ts or now_ts
+                    else:
+                        freeze_start_ts = None
+                else:
+                    freeze_start_ts = None
+                last_freeze_gray = cur_gray_tiny
+
+                if freeze_start_ts is not None and (now_ts - freeze_start_ts) >= settings.freeze_seconds_threshold:
+                    worker.camera_integrity_status = "FROZEN"
+                    worker.camera_integrity_note = f"Feed image frozen for {now_ts - freeze_start_ts:.1f}s — possible stream hang or replay/tamper."
+                    if self.analyzer._can_emit(camera_code, "CAMERA", "CAMERA_TAMPERING", now_ts):
+                        extra_events.append(
+                            ActivityEvent(
+                                camera_code=camera_code,
+                                global_track_id="CAMERA-FEED",
+                                local_track_id="CAM",
+                                object_class="camera",
+                                zone_name="Optical Sensor",
+                                zone_sensitivity="CRITICAL",
+                                activity_type="CAMERA_TAMPERING",
+                                confidence=0.95,
+                                dwell_seconds=now_ts - freeze_start_ts,
+                                speed_norm=0.0,
+                                cameras_count=1,
+                                description=f"Camera {camera_code} feed appears frozen for {now_ts - freeze_start_ts:.1f}s (possible tamper or hang).",
+                                bbox_xyxy=(0.0, 0.0, float(frame.shape[1]), float(frame.shape[0])),
+                            )
+                        )
+                elif cam_int is not None:
+                    worker.camera_integrity_status = cam_int.status
+                    worker.camera_integrity_note = cam_int.note
+                    if cam_int.status in ("OBSTRUCTED_DARK", "OVEREXPOSED_GLARE"):
+                        tamper_start_ts = tamper_start_ts or now_ts
+                        if (now_ts - tamper_start_ts) >= settings.tamper_seconds_threshold:
+                            if self.analyzer._can_emit(camera_code, "CAMERA", "CAMERA_TAMPERING", now_ts):
+                                extra_events.append(
+                                    ActivityEvent(
+                                        camera_code=camera_code,
+                                        global_track_id="CAMERA-OPTICS",
+                                        local_track_id="CAM",
+                                        object_class="camera",
+                                        zone_name="Optical Sensor",
+                                        zone_sensitivity="CRITICAL",
+                                        activity_type="CAMERA_TAMPERING",
+                                        confidence=0.92,
+                                        dwell_seconds=now_ts - tamper_start_ts,
+                                        speed_norm=0.0,
+                                        cameras_count=1,
+                                        description=f"Camera {camera_code} optical anomaly ({cam_int.status}): {cam_int.note}",
+                                        bbox_xyxy=(0.0, 0.0, float(frame.shape[1]), float(frame.shape[0])),
+                                    )
+                                )
+                    else:
+                        tamper_start_ts = None
+
             # Frigate-style motion gating: skip redundant frames if scene is completely static and empty,
             # while still running a full refresh at least once every 1.2s
-            if settings.enable_motion_gating and len(worker.active_tracks) == 0 and (now_ts - last_ai_run_ts) < 1.2:
+            if settings.enable_motion_gating and not extra_events and len(worker.active_tracks) == 0 and (now_ts - last_ai_run_ts) < 1.2:
                 gray_small = cv2.resize(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (160, 90))
                 if prev_gray_small is not None:
                     diff = float(np.mean(cv2.absdiff(gray_small, prev_gray_small)))
@@ -431,6 +506,9 @@ class CctvPipelineManager:
 
             tracks = tracker.update(detections, frame.shape[:2], now_ts=now_ts)
             events = self.analyzer.analyze(camera_code, tracks, worker.zones, now_ts=now_ts)
+            global_heatmap_engine.record_tracks(camera_code, tracks)
+            if extra_events:
+                events.extend(extra_events)
 
             summary_lines = [describe_track_plain_english(t) for t in tracks]
             live_summary = " ".join(summary_lines) if summary_lines else "Area clear. No person or vehicle in camera view."
@@ -443,6 +521,9 @@ class CctvPipelineManager:
                 worker.live_summary_lines = summary_lines
                 worker.live_summary = live_summary
 
+            track_by_gid = {t.global_track_id: t for t in tracks}
+            person_count = sum(1 for t in tracks if t.object_class == "person")
+
             worker.active_tracks = [
                 {
                     "global_track_id": t.global_track_id,
@@ -451,13 +532,24 @@ class CctvPipelineManager:
                     "confidence": round(t.confidence, 2),
                     "posture": t.posture,
                     "head_yaw": t.head_yaw,
+                    "head_scan_transitions": t.head_scan_transitions,
                     "movement_dir": t.movement_dir,
                     "behavior_label": t.behavior_label,
                     "has_phone": t.has_phone,
                     "has_phone_object": t.has_phone_object,
                     "hand_near_ear": t.hand_near_ear,
+                    "front_recording_stance": t.front_recording_stance,
                     "has_bag": t.has_bag,
                     "has_weapon": t.has_weapon,
+                    "owner_track_id": t.owner_track_id,
+                    "original_owner_id": t.original_owner_id,
+                    "wrist_near_waist": t.wrist_near_waist,
+                    "posture_dwell_seconds": round(t.posture_dwell_seconds, 1),
+                    "wrist_speed_norm": round(t.wrist_speed_norm, 2),
+                    "fall_velocity": round(t.fall_velocity, 2),
+                    "posture_changes_count": t.posture_changes_count,
+                    "torso_angle_deg": t.torso_angle_deg,
+                    "knee_angle_deg": t.knee_angle_deg,
                     "zone_name": t.zone_name,
                     "dwell_seconds": round(t.dwell_seconds, 1),
                     "speed_norm": round(t.speed_norm, 3),
@@ -493,8 +585,25 @@ class CctvPipelineManager:
                 keyframe_bytes = worker.latest_jpeg or b""
                 clean_bytes = worker.latest_clean_jpeg or keyframe_bytes
                 tracks_snap_ai = list(worker.active_tracks)
+                shift_ctx = get_shift_context()
                 for ev in events:
-                    risk = assess_risk(ev)
+                    trk_ref = track_by_gid.get(ev.global_track_id)
+                    fb_adj = global_feedback_learner.get_adjustment(camera_code, ev.activity_type)
+                    # Feedback/Learn loop: suppress low-confidence repeats only after multiple FALSE_POSITIVE markings
+                    if fb_adj["conf_boost_required"] > 0 and ev.confidence < min(0.92, 0.55 + fb_adj["conf_boost_required"]):
+                        continue
+                    risk = assess_risk(
+                        ev,
+                        night_mode=worker.night_mode,
+                        has_weapon=bool(trk_ref.has_weapon) if trk_ref else False,
+                        has_bag=bool(trk_ref.has_bag) if trk_ref else False,
+                        has_phone=bool(trk_ref.has_phone_object) if trk_ref else False,
+                        recon_scans=int(trk_ref.head_scan_transitions) if trk_ref else 0,
+                        crowd_size=person_count,
+                        shift_bonus=shift_ctx["risk_bonus"],
+                        shift_mode=shift_ctx["mode"],
+                        feedback_offset=fb_adj["risk_offset"],
+                    )
                     asyncio.run_coroutine_threadsafe(
                         self.on_incident_callback(ev, risk, keyframe_bytes, recent_frames, clean_bytes, tracks_snap_ai),
                         self.loop,
@@ -529,12 +638,27 @@ class CctvPipelineManager:
         canvas = cv2.addWeighted(overlay, 0.14, canvas, 0.86, 0)
 
         alerted_gids = {e.global_track_id for e in events}
+        for e in events:
+            if "," in e.global_track_id:
+                alerted_gids.update(e.global_track_id.split(","))
 
         for trk in tracks:
             x1, y1, x2, y2 = [int(v) for v in trk.bbox_xyxy]
-            suspicious_beh = trk.behavior_label in ("PERSON_DOWN", "CROUCHING", "HANDS_RAISED", "ARM_EXTENDED", "SPRINTING", "PACING_ERRATIC")
-            is_alert = trk.global_track_id in alerted_gids or trk.zone_sensitivity in ("CRITICAL", "RESTRICTED") or suspicious_beh or trk.has_weapon
-            box_color = (0, 55, 255) if is_alert else (60, 230, 110)
+            high_beh = trk.behavior_label in ("PERSON_DOWN", "SPRINTING") or trk.has_weapon
+            caution_beh = trk.behavior_label in (
+                "CROUCHING", "HANDS_RAISED", "ARM_EXTENDED", "PACING_ERRATIC",
+                "RECON_SCANNING", "LOITERING",
+            ) or trk.has_phone_object
+            is_alert = (
+                trk.global_track_id in alerted_gids
+                or trk.zone_sensitivity in ("CRITICAL",)
+                or high_beh
+            )
+            is_caution = (
+                not is_alert
+                and (trk.zone_sensitivity in ("RESTRICTED",) or caution_beh)
+            )
+            box_color = (0, 55, 255) if is_alert else (0, 195, 255) if is_caution else (60, 230, 110)
 
             cv2.rectangle(canvas, (x1, y1), (x2, y2), box_color, 2)
             c_len = min(14, max(6, (x2 - x1) // 4))
@@ -544,7 +668,7 @@ class CctvPipelineManager:
 
             if trk.object_class == "person" and trk.keypoints is not None:
                 kpts = trk.keypoints
-                skel_color = (0, 200, 255) if suspicious_beh else (80, 255, 160)
+                skel_color = (0, 90, 255) if is_alert else (0, 210, 255) if is_caution else (80, 255, 160)
                 for a, b in SKELETON_EDGES:
                     if kpts[a][2] > 0.35 and kpts[b][2] > 0.35:
                         pa = (int(kpts[a][0]), int(kpts[a][1]))
@@ -554,7 +678,7 @@ class CctvPipelineManager:
                     if kpts[idx_k][2] > 0.35:
                         cv2.circle(canvas, (int(kpts[idx_k][0]), int(kpts[idx_k][1])), 3, (255, 255, 255), -1)
 
-            pts = list(trk.trajectory)[-20:]
+            pts = list(trk.trajectory)[-24:]
             for i in range(1, len(pts)):
                 p1 = (int(pts[i - 1][0] * w), int(pts[i - 1][1] * h))
                 p2 = (int(pts[i][0] * w), int(pts[i][1] * h))
@@ -564,21 +688,40 @@ class CctvPipelineManager:
                 label = f"{trk.global_track_id} | {trk.behavior_label}"
                 if trk.movement_dir != "STATIONARY":
                     label += f" ({trk.movement_dir.replace('MOVING_', '')})"
-                if trk.has_phone:
+                if trk.has_weapon:
+                    label += " [WPN!]"
+                if trk.has_phone_object and trk.front_recording_stance:
+                    label += " [REC]"
+                elif trk.has_phone:
                     label += " [PHONE]"
+                if trk.head_scan_transitions >= 2:
+                    label += f" [SCAN:{trk.head_scan_transitions}x]"
+                if trk.wrist_speed_norm >= settings.altercation_wrist_speed_threshold:
+                    label += " [AGIT]"
             else:
                 label = f"{trk.global_track_id} | {trk.object_class.upper()} {trk.confidence:.0%}"
 
-            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.43, 1)
+            (tw, th), _ = cv2.getTextSize(label, cv2.FONT_HERSHEY_SIMPLEX, 0.41, 1)
             cv2.rectangle(canvas, (x1, max(0, y1 - th - 10)), (x1 + tw + 8, y1), box_color, -1)
-            cv2.putText(canvas, label, (x1 + 4, max(12, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (10, 12, 14), 1, cv2.LINE_AA)
+            cv2.putText(canvas, label, (x1 + 4, max(12, y1 - 4)), cv2.FONT_HERSHEY_SIMPLEX, 0.41, (10, 12, 14), 1, cv2.LINE_AA)
 
         cv2.rectangle(canvas, (0, 0), (w, 26), (10, 14, 18), -1)
         ts_str = time.strftime("%H:%M:%S", time.localtime())
-        hud = f"AEGIS // {worker.camera_code} | VID:{worker.current_fps:.0f}fps AI:{worker.ai_fps:.1f}fps | TRK:{len(tracks)} | {ts_str}"
-        cv2.putText(canvas, hud, (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.43, (110, 235, 175), 1, cv2.LINE_AA)
+        acc_short = "CUDA" if "CUDA" in self.detector.accelerator else "OV-GPU" if "OpenVINO" in self.detector.accelerator else "CPU"
+        hud = f"AEGIS // {worker.camera_code} | {acc_short} | V:{worker.current_fps:.0f} A:{worker.ai_fps:.1f}fps | TRK:{len(tracks)} | {ts_str}"
+        cv2.putText(canvas, hud, (10, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.41, (110, 235, 175), 1, cv2.LINE_AA)
+
+        badges = []
         if worker.night_mode:
-            cv2.putText(canvas, "CLAHE", (w - 60, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.4, (80, 220, 255), 1, cv2.LINE_AA)
+            badges.append(("CLAHE", (80, 220, 255)))
+        if worker.camera_integrity_status not in ("CLEAR", "NO_FRAME"):
+            bcol = (0, 65, 255) if worker.camera_integrity_status in ("OBSTRUCTED_DARK", "OVEREXPOSED_GLARE", "FROZEN") else (0, 195, 255)
+            badges.append((worker.camera_integrity_status[:10], bcol))
+        bx = w - 8
+        for btxt, bcol in reversed(badges):
+            (btw, _), _ = cv2.getTextSize(btxt, cv2.FONT_HERSHEY_SIMPLEX, 0.37, 1)
+            bx -= btw + 8
+            cv2.putText(canvas, btxt, (bx, 18), cv2.FONT_HERSHEY_SIMPLEX, 0.37, bcol, 1, cv2.LINE_AA)
 
         if events:
             cv2.rectangle(canvas, (0, h - 26), (w, h), (15, 15, 180), -1)
@@ -628,6 +771,8 @@ class CctvPipelineManager:
                 "current_fps": w.current_fps,
                 "ai_fps": w.ai_fps,
                 "night_mode": w.night_mode,
+                "camera_integrity_status": w.camera_integrity_status,
+                "camera_integrity_note": w.camera_integrity_note,
                 "live_summary": w.live_summary,
                 "active_tracks": w.active_tracks,
                 "active_track_count": len(w.active_tracks),
@@ -635,6 +780,8 @@ class CctvPipelineManager:
         return {
             "cameras": cams,
             "total_active_tracks": total_tracks,
+            "ai_accelerator": self.detector.accelerator,
+            "shift_context": get_shift_context(),
             "recent_transits": self.reid.get_recent_transits(15),
         }
 

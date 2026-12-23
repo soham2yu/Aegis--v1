@@ -11,6 +11,7 @@ import {
   Send,
 } from 'lucide-react';
 import { apiGet, apiPost } from '../api';
+import { BEHAVIOR_LABELS, formatLocalTime } from '../humanize';
 import IntelligenceDossierCard from './IntelligenceDossierCard';
 
 export default function CameraReportsPanel({ cameras, telemetry, selectedCamera, onSelectCamera, onToast }) {
@@ -195,10 +196,10 @@ export default function CameraReportsPanel({ cameras, telemetry, selectedCamera,
                   value={aiMode}
                   onChange={(e) => setAiMode(e.target.value)}
                   className="rounded-xl border border-slate-700 bg-slate-900 px-2.5 py-2 text-[11px] font-mono text-slate-200"
-                  title="Choose Fast Telemetry AI (~20s) or Deep Vision Pixel Scan (~95s on CPU)"
+                  title="Choose Fast GPU Telemetry AI or Deep Vision Pixel Scan"
                 >
-                  <option value="fast">Fast Intel (qwen2.5:1.5b • ~20s)</option>
-                  <option value="vision">Vision Pixel Scan (qwen2.5vl:3b • ~95s)</option>
+                  <option value="fast">Fast Intel (qwen2.5:1.5b • GPU)</option>
+                  <option value="vision">Vision Pixel Scan (qwen2.5vl:3b • Deep)</option>
                 </select>
                 <button
                   disabled={generating}
@@ -208,8 +209,8 @@ export default function CameraReportsPanel({ cameras, telemetry, selectedCamera,
                   <BrainCircuit className={`w-4 h-4 ${generating ? 'animate-pulse' : ''}`} />
                   {generating
                     ? aiMode === 'vision'
-                      ? 'Scanning Pixels (~95s)...'
-                      : 'Running Deep AI (~20s)...'
+                      ? 'Scanning Pixels…'
+                      : 'Analyzing Feed…'
                     : 'Run Deep Intelligence Analysis'}
                 </button>
               </div>
@@ -314,9 +315,9 @@ export default function CameraReportsPanel({ cameras, telemetry, selectedCamera,
                     const pct = Math.round((count / totalObs) * 100);
                     return (
                       <div key={label} className="space-y-1">
-                        <div className="flex justify-between text-xs font-mono">
-                          <span className="text-slate-200">{label}</span>
-                          <span className="text-emerald-300">{pct}%</span>
+                        <div className="flex justify-between text-xs">
+                          <span className="text-slate-200 font-medium">{BEHAVIOR_LABELS[label] || label}</span>
+                          <span className="font-mono text-emerald-300 tabular-nums">{pct}%</span>
                         </div>
                         <div className="h-2 rounded-full bg-slate-800 overflow-hidden">
                           <div className="h-full bg-gradient-to-r from-emerald-500 to-cyan-400" style={{ width: `${pct}%` }} />
@@ -344,8 +345,8 @@ export default function CameraReportsPanel({ cameras, telemetry, selectedCamera,
                       key={idx}
                       className="flex items-start gap-3 rounded-xl border border-slate-800/80 bg-slate-950/60 px-3.5 py-2.5 text-xs"
                     >
-                      <span className="font-mono text-slate-400 shrink-0">
-                        {new Date(item.time).toLocaleTimeString()}
+                      <span className="font-mono text-slate-400 shrink-0 tabular-nums">
+                        {formatLocalTime(item.time)}
                       </span>
                       <span className="text-slate-100">{item.sentence}</span>
                     </li>

@@ -46,7 +46,14 @@ def _extract_json_block(text: str) -> Optional[Dict[str, Any]]:
         parsed = json.loads(candidate)
         return parsed if isinstance(parsed, dict) else None
     except Exception:
-        return None
+        # Self-repair common small-LLM JSON flaws (trailing commas, smart quotes)
+        repaired = re.sub(r",\s*([}\]])", r"\1", candidate)
+        repaired = repaired.replace("\u201c", '"').replace("\u201d", '"').replace("\u2019", "'")
+        try:
+            parsed = json.loads(repaired)
+            return parsed if isinstance(parsed, dict) else None
+        except Exception:
+            return None
 
 
 def _normalize_text(val: Any, fallback: str) -> str:
@@ -105,10 +112,16 @@ def _merge_with_fallback(
         pre.distraction_pct,
     )
 
-    # Guardrail: if pre-screener detected strong weapon/perimeter breach, never downgrade silently to fake without strong evidence
-    if activity_type in ("WEAPON_DETECTED", "PERIMETER_BREACH") and real_score < 45 and pre.real_risk_score >= 60:
-        verdict = "NEEDS_VERIFICATION"
-        real_score = max(real_score, pre.real_risk_score - 10)
+    # Guardrail: never silently downgrade critical physical/tamper threats or active multi-stage attack chains
+    critical_acts = {
+        "WEAPON_DETECTED", "PERIMETER_BREACH", "RAPID_COLLAPSE",
+        "ALTERCATION_SUSPECTED", "TAILGATING_SUSPECTED", "CAMERA_TAMPERING",
+        "THEFT_SNATCH_AND_RUN", "OBJECT_DISPLACEMENT_THEFT", "SURRENDER_OR_HOLDUP",
+        "BREAK_IN_PRYING", "FIRE_OR_SMOKE_DETECTED", "MASKED_SUSPECT_DETECTED",
+    }
+    if (activity_type in critical_acts or pre.threat_chains) and real_score < 50 and pre.real_risk_score >= 55:
+        verdict = "REAL_RISK" if pre.threat_chains else "NEEDS_VERIFICATION"
+        real_score = max(real_score, pre.real_risk_score - 8)
     # Guardrail: keep fake/benign probability consistent when both model and pre-screen agree it's benign
     if verdict == "FAKE_OR_BENIGN" and real_score <= 30 and false_alarm_pct < 60:
         false_alarm_pct = max(false_alarm_pct, pre.false_alarm_pct, 65)
@@ -167,6 +180,8 @@ def _merge_with_fallback(
         "real_risk_score": real_score,
         "false_alarm_pct": false_alarm_pct,
         "distraction_pct": distraction_pct,
+        "scene_anomaly_score": pre.scene_anomaly_score,
+        "threat_chains": pre.threat_chains,
         "headline": _normalize_text(p.get("headline"), default_headline),
         "scene_environment": _normalize_text(p.get("scene_environment"), default_scene),
         "person_details": _normalize_text(p.get("person_details"), default_person),
@@ -359,6 +374,7 @@ class OllamaTacticalAdvisor:
             hand_near_ear=hand_near_ear,
             frame_bytes=keyframe_bytes,
             recent_timeline=recent_timeline,
+            camera_code=camera_code,
         )
 
         await self.refresh_status()
@@ -367,11 +383,21 @@ class OllamaTacticalAdvisor:
 
         tracks_txt = "\n".join(
             f"- {t.get('global_track_id')} ({t.get('object_class')}): behavior={t.get('behavior_label')}, "
-            f"posture={t.get('posture')}, gaze={t.get('head_yaw')}, move={t.get('movement_dir')}, "
-            f"dwell={t.get('dwell_seconds')}s, conf={t.get('confidence')}, "
-            f"phone_obj={t.get('has_phone_object')}, hand_near_ear={t.get('hand_near_ear')}, bag={t.get('has_bag')}"
+            f"posture={t.get('posture')}, gaze={t.get('head_yaw')}, scans={t.get('head_scan_transitions', 0)}x, "
+            f"move={t.get('movement_dir')}, speed={t.get('speed_norm', 0)}, wrist_spd={t.get('wrist_speed_norm', 0)}, "
+            f"fall_vel={t.get('fall_velocity', 0)}, dwell={t.get('dwell_seconds')}s, conf={t.get('confidence')}, "
+            f"weapon={t.get('has_weapon', False)}, phone_obj={t.get('has_phone_object')}, "
+            f"filming_stance={t.get('front_recording_stance', False)}, hand_near_ear={t.get('hand_near_ear')}, "
+            f"bag={t.get('has_bag')}, owner={t.get('owner_track_id') or '-'}, "
+            f"wrist_waist={t.get('wrist_near_waist', False)}, posture_dwell={t.get('posture_dwell_seconds', 0)}s"
             for t in tracks
         ) or "- No tracked objects in frame"
+
+        chains_txt = (
+            "; ".join(f"{c['chain_type']} ({c['severity']}, {c['confidence']}%): {c['summary']}" for c in pre.threat_chains)
+            if pre.threat_chains
+            else "None"
+        )
 
         timeline_txt = "\n".join(
             f"- {item.get('sentence', '')}" for item in (recent_timeline or [])[:6]
@@ -380,7 +406,7 @@ class OllamaTacticalAdvisor:
         honesty_rule = (
             "Describe ONLY actual pixels visible in the attached image plus telemetry. Do NOT guess unseen details."
             if (use_vision and vision_model and keyframe_bytes)
-            else "IMPORTANT: You do NOT see raw pixels in fast telemetry mode. Do NOT invent clothing colors, masks, desks, laptops, cups, or objects absent from ACTIVE TRACKS. Rely strictly on YOLO11m/Pose telemetry and optical stats, and mention Visual Scan mode if pixel verification is helpful."
+            else "IMPORTANT: You do NOT see raw pixels in fast telemetry mode. Do NOT invent clothing colors, masks, desks, laptops, cups, or objects absent from ACTIVE TRACKS. Rely strictly on YOLO11m/Pose telemetry, threat chains, and optical stats, and mention Visual Scan mode if pixel verification is helpful."
         )
 
         prompt = (
@@ -388,6 +414,7 @@ class OllamaTacticalAdvisor:
             f"{honesty_rule}\n\n"
             f"CAM: {camera_code} ({camera_name or zone_name}) | ZONE: {zone_name} ({zone_sensitivity})\n"
             f"EVENT: {activity_type or 'LIVE_SCENE_AUDIT'} | BASE SCORE: {risk_score}/100 | DWELL: {dwell_seconds:.1f}s | CAMS: {cameras_count}\n"
+            f"ANOMALY_VS_BASELINE: {pre.scene_anomaly_score}/100 | THREAT_CHAINS: {chains_txt}\n"
             f"SUMMARY: {description or 'Live monitoring check'}\n"
             f"OPTICS: {pre.camera_integrity.status if pre.camera_integrity else 'UNKNOWN'} ({pre.camera_integrity.note if pre.camera_integrity else ''})\n"
             f"PRE-SCREEN: verdict={pre.verdict}, real={pre.real_risk_score}, fake={pre.false_alarm_pct}%, distract={pre.distraction_pct}%\n"
