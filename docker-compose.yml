@@ -1,0 +1,59 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    container_name: aegis-postgres
+    environment:
+      POSTGRES_USER: aegis
+      POSTGRES_PASSWORD: aegis_secure_password
+      POSTGRES_DB: aegis_surveillance
+    ports:
+      - "5432:5432"
+    volumes:
+      - aegis_pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U aegis -d aegis_surveillance"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+
+  ollama:
+    image: ollama/ollama:latest
+    container_name: aegis-ollama
+    ports:
+      - "11434:11434"
+    volumes:
+      - aegis_ollama:/root/.ollama
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    container_name: aegis-backend
+    environment:
+      AEGIS_DATABASE_URL: postgresql+psycopg2://aegis:aegis_secure_password@postgres:5432/aegis_surveillance
+      AEGIS_OLLAMA_BASE_URL: http://ollama:11434
+      AEGIS_OLLAMA_VISION_MODEL: qwen2.5vl:3b
+      AEGIS_OLLAMA_TEXT_MODEL: qwen2.5:1.5b
+      AEGIS_YOLO_MODEL: yolov8s.pt
+      AEGIS_FABRIC_MODE: hybrid
+    ports:
+      - "8000:8000"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    volumes:
+      - ./backend/evidence_vault:/app/evidence_vault
+
+  frontend:
+    build:
+      context: ./frontend
+      dockerfile: Dockerfile
+    container_name: aegis-frontend
+    ports:
+      - "5173:80"
+    depends_on:
+      - backend
+
+volumes:
+  aegis_pgdata:
+  aegis_ollama:

@@ -1,0 +1,123 @@
+import json
+import logging
+import os
+from contextlib import contextmanager
+from typing import List
+
+import cv2
+from sqlalchemy import create_engine, text
+from sqlalchemy.orm import sessionmaker, Session
+
+from app.config import settings
+from app.db.models import Base, Camera
+
+logger = logging.getLogger("aegis.db")
+
+ACTIVE_DB_ENGINE_NAME = "postgresql"
+
+
+def _create_engine_with_fallback():
+    global ACTIVE_DB_ENGINE_NAME
+    try:
+        pg_engine = create_engine(
+            settings.database_url,
+            pool_pre_ping=True,
+            connect_args={"connect_timeout": 2},
+        )
+        with pg_engine.connect() as conn:
+            conn.execute(text("SELECT 1"))
+        ACTIVE_DB_ENGINE_NAME = "postgresql"
+        logger.info("Connected to PostgreSQL primary database.")
+        return pg_engine
+    except Exception as exc:
+        logger.warning(
+            "PostgreSQL unavailable (%s). Activating local SQLite fallback at %s.",
+            exc,
+            settings.sqlite_fallback_url,
+        )
+        ACTIVE_DB_ENGINE_NAME = "sqlite (postgres-ready)"
+        return create_engine(
+            settings.sqlite_fallback_url,
+            connect_args={"check_same_thread": False},
+        )
+
+
+engine = _create_engine_with_fallback()
+SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
+
+
+def get_db():
+    db = SessionLocal()
+    try:
+        yield db
+    finally:
+        db.close()
+
+
+@contextmanager
+def db_session() -> Session:
+    db = SessionLocal()
+    try:
+        yield db
+        db.commit()
+    except Exception:
+        db.rollback()
+        raise
+    finally:
+        db.close()
+
+
+def discover_local_webcams(max_indices: int = 3) -> List[dict]:
+    """Probes real local laptop/USB webcams via DirectShow on Windows (or default on Linux)."""
+    found: List[dict] = []
+    backend = cv2.CAP_DSHOW if os.name == "nt" else cv2.CAP_ANY
+    for idx in range(max_indices):
+        cap = cv2.VideoCapture(idx, backend)
+        if cap.isOpened():
+            ok, _ = cap.read()
+            w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)) or 640
+            h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT)) or 480
+            cap.release()
+            if ok:
+                found.append(
+                    {
+                        "index": idx,
+                        "label": "Laptop Integrated Camera" if idx == 0 else f"USB / External Camera #{idx}",
+                        "resolution": f"{w}x{h}",
+                    }
+                )
+    return found
+
+
+def init_db():
+    Base.metadata.create_all(bind=engine)
+    with db_session() as db:
+        # Purge any legacy simulated/fake cameras from earlier prototypes
+        fake_cams = db.query(Camera).filter(Camera.source_type == "simulated").all()
+        for fc in fake_cams:
+            db.delete(fc)
+        if fake_cams:
+            db.commit()
+            logger.info("Removed %d legacy simulated camera entries.", len(fake_cams))
+
+        # Auto-register real hardware laptop/USB webcam if no real cameras exist yet
+        if db.query(Camera).count() == 0:
+            local_cams = discover_local_webcams(max_indices=2)
+            for i, hw in enumerate(local_cams):
+                cam_code = f"CAM-{i + 1:02d}"
+                db.add(
+                    Camera(
+                        camera_code=cam_code,
+                        name=hw["label"],
+                        location="Command Workstation Local Optical Feed",
+                        sector="ALPHA",
+                        source_type="webcam",
+                        source_uri=str(hw["index"]),
+                        status="ONLINE",
+                        fps=settings.target_fps,
+                        resolution=hw["resolution"],
+                        night_vision_enhance=True,
+                        zones_json=json.dumps([]),
+                    )
+                )
+                logger.info("Auto-registered real hardware camera %s (%s).", cam_code, hw["label"])

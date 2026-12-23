@@ -1,0 +1,35 @@
+# Python virtual environments & caches
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.pyo
+.pytest_cache/
+
+# Node / Frontend
+frontend/node_modules/
+frontend/dist/
+npm-debug.log*
+
+# Local Databases & Runtime Artifacts
+*.db
+*.sqlite
+*.sqlite3
+.env
+backend/.env
+backend/uploads/*
+backend/evidence_vault/*
+!backend/evidence_vault/.gitkeep
+!backend/uploads/.gitkeep
+backend/kernel.errors.txt
+
+# Heavy AI Weights & Exported OpenVINO Models (auto-downloaded / exported on setup)
+*.pt
+*.onnx
+*_openvino_model/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
