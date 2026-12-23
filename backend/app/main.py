@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+import re
 import shutil
 import socket
 import uuid
@@ -12,18 +13,29 @@ from typing import List
 import cv2
 from fastapi import Depends, FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
+from fastapi.responses import Response, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy.orm import Session
 
 from app.ai.activity_analyzer import ActivityEvent
+from app.ai.context_agent import get_shift_context
 from app.ai.detector import YoloDetector
+from app.ai.feedback_learner import global_feedback_learner
+from app.ai.heatmap_engine import global_heatmap_engine
 from app.ai.ollama_advisor import OllamaTacticalAdvisor
 from app.ai.report_generator import build_camera_analytics, generate_camera_report
 from app.ai.risk_engine import RiskAssessment
 from app.alerts.alert_manager import AlertHub, create_alert_record
 from app.blockchain.evidence_service import FabricEvidenceService
 from app.cctv.stream_manager import CctvPipelineManager, save_evidence_clip, test_camera_connection
+from app.storage.storage_manager import (
+    build_forensic_zip_bundle,
+    create_online_db_backup,
+    get_storage_status,
+    load_storage_policy,
+    run_retention_cleanup,
+    save_storage_policy,
+)
 from app.config import settings
 from app.db.database import ACTIVE_DB_ENGINE_NAME, db_session, discover_local_webcams, get_db, init_db
 from app.db.models import Alert, BehaviorObservation, Camera, EvidenceLedger, Incident
@@ -95,13 +107,14 @@ async def handle_detected_incident(
     keyframe_path: Path | None = None
     clip_path: Path | None = None
 
-    if keyframe_bytes:
+    policy = load_storage_policy()
+    if keyframe_bytes and policy.get("save_annotated_keyframes", True):
         keyframe_path = settings.evidence_dir / f"{incident_code}_keyframe.jpg"
         keyframe_path.write_bytes(keyframe_bytes)
-    if clean_bytes:
+    if clean_bytes and policy.get("save_clean_frames", True):
         clean_path = settings.evidence_dir / f"{incident_code}_clean.jpg"
         clean_path.write_bytes(clean_bytes)
-    if recent_frames:
+    if recent_frames and policy.get("save_video_clips", True):
         clip_path = settings.evidence_dir / f"{incident_code}_clip.mp4"
         save_evidence_clip(recent_frames[-32:], clip_path, fps=8.0)
 
@@ -149,6 +162,7 @@ async def handle_detected_incident(
                 "dwell_seconds": round(event.dwell_seconds, 2),
                 "speed_norm": round(event.speed_norm, 3),
                 "risk_factors": risk.factors,
+                "compound_flags": risk.compound_flags,
             },
         )
         inc.evidence_id = ev_rec.evidence_id
@@ -312,7 +326,7 @@ async def lifespan(app: FastAPI):
     await ollama_advisor.refresh_status()
     warmup_task = asyncio.create_task(ollama_advisor.warmup())
     tele_task = asyncio.create_task(_telemetry_broadcaster())
-    logger.info("AEGIS Command Backend v2 initialized (DB=%s, YOLO=%s, Pose=%s)", ACTIVE_DB_ENGINE_NAME, detector.model_name, detector.pose_ready)
+    logger.info("AEGIS Command Backend v%s initialized (DB=%s, YOLO=%s, Pose=%s, Accel=%s)", settings.version, ACTIVE_DB_ENGINE_NAME, detector.model_name, detector.pose_ready, detector.accelerator)
     yield
     warmup_task.cancel()
     tele_task.cancel()
@@ -351,6 +365,7 @@ async def health_check():
         "ollama": ollama_status,
         "fabric_channel": settings.fabric_channel,
         "fabric_chaincode": settings.fabric_chaincode,
+        "shift_context": get_shift_context(),
         "cameras_online": len(pipeline_manager.workers) if pipeline_manager else 0,
     }
 
@@ -468,7 +483,21 @@ async def upload_video_camera(
     file: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
-    dest = settings.uploads_dir / f"{camera_code}_{file.filename}"
+    allowed_exts = {".mp4", ".avi", ".mov", ".mkv", ".webm", ".m4v"}
+    safe_code = re.sub(r"[^A-Za-z0-9_-]", "", camera_code.strip())
+    if not safe_code:
+        raise HTTPException(status_code=400, detail="Invalid camera code.")
+    raw_name = Path(file.filename or "upload.mp4").name
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", raw_name)
+    if Path(safe_name).suffix.lower() not in allowed_exts:
+        raise HTTPException(status_code=400, detail=f"Unsupported video format. Allowed: {', '.join(sorted(allowed_exts))}")
+
+    uploads_root = settings.uploads_dir.resolve()
+    dest = (uploads_root / f"{safe_code}_{safe_name}").resolve()
+    if dest.parent != uploads_root:
+        raise HTTPException(status_code=400, detail="Invalid upload path.")
+
+    camera_code = safe_code
     with dest.open("wb") as f:
         shutil.copyfileobj(file.file, f)
 
@@ -522,6 +551,26 @@ async def upload_video_camera(
         night_vision_enhance=cam.night_vision_enhance,
         zones=zones_list,
     )
+
+
+@app.post("/api/cameras/{camera_code}/restart")
+def restart_camera(camera_code: str, db: Session = Depends(get_db)):
+    cam = db.query(Camera).filter(Camera.camera_code == camera_code).first()
+    if not cam:
+        raise HTTPException(status_code=404, detail="Camera not found")
+    if pipeline_manager:
+        pipeline_manager.start_camera(
+            {
+                "camera_code": cam.camera_code,
+                "name": cam.name,
+                "sector": cam.sector,
+                "source_type": cam.source_type,
+                "source_uri": cam.source_uri,
+                "night_vision_enhance": cam.night_vision_enhance,
+                "zones": json.loads(cam.zones_json),
+            }
+        )
+    return {"restarted": camera_code}
 
 
 @app.put("/api/cameras/{camera_code}/zones")
@@ -675,8 +724,9 @@ async def replay_incident_mjpeg(incident_id: int, db: Session = Depends(get_db))
     inc = db.query(Incident).filter(Incident.id == incident_id).first()
     if not inc or not inc.clip_path:
         raise HTTPException(status_code=404, detail="Clip not found")
-    clip_file = settings.evidence_dir / inc.clip_path
-    if not clip_file.exists():
+    ev_root = settings.evidence_dir.resolve()
+    clip_file = (ev_root / Path(inc.clip_path).name).resolve()
+    if clip_file.parent != ev_root or not clip_file.exists():
         raise HTTPException(status_code=404, detail="Clip file missing on disk")
 
     async def clip_generator():
@@ -706,7 +756,13 @@ def update_incident_status(incident_id: int, payload: IncidentStatusUpdate, db: 
     inc.status = payload.status
     inc.acknowledged_by = payload.acknowledged_by
     db.commit()
-    return {"id": inc.id, "status": inc.status, "acknowledged_by": inc.acknowledged_by}
+    fb_adj = global_feedback_learner.record_verdict(inc.camera_code, inc.activity_type, payload.status)
+    return {
+        "id": inc.id,
+        "status": inc.status,
+        "acknowledged_by": inc.acknowledged_by,
+        "feedback_learned": fb_adj,
+    }
 
 
 @app.post("/api/incidents/{incident_id}/reanalyze")
@@ -763,6 +819,26 @@ def list_alerts(unacknowledged_only: bool = False, limit: int = 50, db: Session 
     if unacknowledged_only:
         q = q.filter(Alert.acknowledged.is_(False))
     return q.order_by(Alert.created_at.desc()).limit(limit).all()
+
+
+@app.post("/api/alerts/acknowledge-all")
+async def acknowledge_all_alerts(payload: AlertAckRequest, db: Session = Depends(get_db)):
+    now = datetime.now(timezone.utc)
+    updated = (
+        db.query(Alert)
+        .filter(Alert.acknowledged.is_(False))
+        .update(
+            {
+                Alert.acknowledged: True,
+                Alert.acknowledged_by: payload.acknowledged_by,
+                Alert.acknowledged_at: now,
+            },
+            synchronize_session=False,
+        )
+    )
+    db.commit()
+    await alert_hub.broadcast("alert_acknowledged", {"id": "all", "count": updated, "acknowledged_by": payload.acknowledged_by})
+    return {"acknowledged_count": updated, "acknowledged_by": payload.acknowledged_by}
 
 
 @app.post("/api/alerts/{alert_id}/acknowledge")
@@ -858,3 +934,360 @@ async def websocket_live(ws: WebSocket):
             await ws.receive_text()
     except WebSocketDisconnect:
         await alert_hub.disconnect(ws)
+
+
+# ─── Storage Management & Forensic Backup Endpoints ──────────────────────────
+
+@app.get("/api/storage/status")
+def api_storage_status(db: Session = Depends(get_db)):
+    return get_storage_status(db)
+
+
+@app.get("/api/storage/policy")
+def api_get_storage_policy():
+    return load_storage_policy()
+
+
+@app.put("/api/storage/policy")
+def api_update_storage_policy(payload: dict):
+    return save_storage_policy(payload)
+
+
+@app.post("/api/storage/cleanup")
+def api_run_storage_cleanup(payload: dict | None = None, db: Session = Depends(get_db)):
+    days = (payload or {}).get("older_than_days")
+    return run_retention_cleanup(db, older_than_days=days)
+
+
+@app.get("/api/storage/export-bundle")
+def api_export_evidence_bundle(limit: int = 100, db: Session = Depends(get_db)):
+    zip_bytes = build_forensic_zip_bundle(db, limit=max(1, min(500, limit)))
+    fname = f"AEGIS_Evidence_Bundle_{datetime.now().strftime('%Y%m%d_%H%M%S')}.zip"
+    return Response(
+        content=zip_bytes,
+        media_type="application/zip",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@app.get("/api/storage/backup-db")
+def api_backup_database():
+    try:
+        raw = create_online_db_backup()
+    except FileNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    fname = f"AEGIS_Backup_{datetime.now().strftime('%Y%m%d_%H%M%S')}.db"
+    return Response(
+        content=raw,
+        media_type="application/octet-stream",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+# ─── Unique Surveillance Tools: Heatmaps & Shift Handover SITREP ─────────────
+
+@app.get("/api/cameras/{camera_code}/heatmap")
+def api_camera_heatmap(camera_code: str):
+    clean_jpg = pipeline_manager.get_latest_clean_jpeg(camera_code) if pipeline_manager else None
+    rendered = global_heatmap_engine.render_overlay_jpeg(camera_code, clean_jpg)
+    if not rendered:
+        raise HTTPException(status_code=404, detail="Heatmap unavailable")
+    return Response(content=rendered, media_type="image/jpeg", headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/cameras/{camera_code}/heatmap/reset")
+def api_reset_camera_heatmap(camera_code: str):
+    global_heatmap_engine.reset(camera_code)
+    return {"reset": camera_code}
+
+
+@app.get("/api/reports/sitrep")
+def api_generate_sitrep(hours: int = 8, db: Session = Depends(get_db)):
+    """Generates a complete Duty Officer Shift Handover Briefing (SITREP) across all cameras."""
+    from collections import Counter
+    from datetime import timedelta
+
+    window_h = max(1, min(168, hours))
+    since = datetime.now(timezone.utc) - timedelta(hours=window_h)
+    cams = db.query(Camera).order_by(Camera.camera_code.asc()).all()
+    incs = db.query(Incident).filter(Incident.created_at >= since).all()
+    unack = db.query(Alert).filter(Alert.acknowledged.is_(False)).count()
+    blocks = db.query(EvidenceLedger).count()
+    tampered = db.query(EvidenceLedger).filter(EvidenceLedger.tamper_status == "TAMPERED").count()
+    tele = pipeline_manager.get_telemetry_snapshot() if pipeline_manager else {"cameras": {}, "recent_transits": []}
+
+    by_cam = Counter(i.camera_code for i in incs)
+    by_act = Counter(i.activity_type for i in incs)
+    by_risk = Counter(i.risk_level for i in incs)
+    hotspot_cam = by_cam.most_common(1)[0] if by_cam else None
+
+    cam_health = []
+    for c in cams:
+        ct = tele.get("cameras", {}).get(c.camera_code, {})
+        cam_health.append(
+            {
+                "camera_code": c.camera_code,
+                "name": c.name,
+                "status": ct.get("status", c.status),
+                "optics": ct.get("camera_integrity_status", "CLEAR"),
+                "fps": ct.get("current_fps", 0.0),
+                "incidents": by_cam.get(c.camera_code, 0),
+                "active_tracks": ct.get("active_track_count", 0),
+            }
+        )
+
+    high_n = by_risk.get("HIGH", 0)
+    med_n = by_risk.get("MEDIUM", 0)
+    if high_n >= 3 or tampered > 0:
+        condition = "HIGH ALERT"
+    elif high_n >= 1 or med_n >= 3 or unack >= 5:
+        condition = "GUARDED / WATCH"
+    else:
+        condition = "CALM / NORMAL"
+
+    top_event_txt = (
+        ", ".join(f"{k.replace('_', ' ').title()} ({v})" for k, v in by_act.most_common(4))
+        if by_act
+        else "None recorded"
+    )
+    summary = (
+        f"Shift Status: {condition}. Over the last {window_h} hour(s), AEGIS monitored {len(cams)} camera(s) "
+        f"and recorded {len(incs)} incident(s) ({high_n} urgent, {med_n} watch). "
+        f"Pending alerts awaiting review: {unack}. "
+        + (f"Most active camera: {hotspot_cam[0]} ({hotspot_cam[1]} events). " if hotspot_cam else "All areas remained calm. ")
+        + f"Evidence vault holds {blocks} sealed block(s)"
+        + (f" ({tampered} flagged for review)." if tampered else " (100% intact).")
+    )
+
+    md_lines = [
+        f"# AEGIS Shift Handover Briefing (SITREP)",
+        f"- **Generated:** {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M UTC')}",
+        f"- **Window:** Last {window_h} hours",
+        f"- **Overall Status:** {condition}",
+        "",
+        "## Executive Summary",
+        summary,
+        "",
+        f"## Top Activity Types\n{top_event_txt}",
+        "",
+        "## Camera Health",
+        *[
+            f"- **{ch['camera_code']} ({ch['name']}):** {ch['status']} | Optics: {ch['optics']} | {ch['incidents']} event(s) | {ch['active_tracks']} active track(s)"
+            for ch in cam_health
+        ],
+        "",
+        "## Evidence Integrity",
+        f"- Sealed Blocks: {blocks} | Tampered Flags: {tampered}",
+        f"- Cross-Camera Handoffs (recent): {len(tele.get('recent_transits', []))}",
+    ]
+
+    return {
+        "generated_at": datetime.now(timezone.utc).isoformat(),
+        "window_hours": window_h,
+        "condition": condition,
+        "summary": summary,
+        "totals": {
+            "cameras": len(cams),
+            "incidents": len(incs),
+            "high": high_n,
+            "medium": med_n,
+            "low": by_risk.get("LOW", 0),
+            "unacknowledged_alerts": unack,
+            "sealed_blocks": blocks,
+            "tampered_blocks": tampered,
+            "recent_handoffs": len(tele.get("recent_transits", [])),
+        },
+        "hotspot_camera": {"camera_code": hotspot_cam[0], "count": hotspot_cam[1]} if hotspot_cam else None,
+        "top_activities": [{"activity": k, "count": v} for k, v in by_act.most_common(6)],
+        "cameras": cam_health,
+        "markdown": "\n".join(md_lines),
+    }
+
+
+# ─── Slide-Aligned Endpoints: Global Search & Trace + 5-Agent Status + Feedback ─
+
+@app.get("/api/search/trace")
+def api_search_and_trace(q: str = "", camera_code: str = "", limit: int = 60, db: Session = Depends(get_db)):
+    """Unified global Search & Trace across incidents, behavior logs, live tracks, and sealed evidence."""
+    from sqlalchemy import or_
+
+    query_str = q.strip()
+    lim = max(1, min(150, limit))
+    like_pat = f"%{query_str}%"
+
+    inc_q = db.query(Incident)
+    obs_q = db.query(BehaviorObservation)
+    ev_q = db.query(EvidenceLedger)
+
+    if camera_code:
+        inc_q = inc_q.filter(Incident.camera_code == camera_code)
+        obs_q = obs_q.filter(BehaviorObservation.camera_code == camera_code)
+        ev_q = ev_q.filter(EvidenceLedger.camera_code == camera_code)
+
+    if query_str:
+        inc_q = inc_q.filter(
+            or_(
+                Incident.global_track_id.ilike(like_pat),
+                Incident.incident_code.ilike(like_pat),
+                Incident.camera_code.ilike(like_pat),
+                Incident.activity_type.ilike(like_pat),
+                Incident.description.ilike(like_pat),
+                Incident.zone_name.ilike(like_pat),
+                Incident.object_class.ilike(like_pat),
+            )
+        )
+        obs_q = obs_q.filter(
+            or_(
+                BehaviorObservation.global_track_id.ilike(like_pat),
+                BehaviorObservation.camera_code.ilike(like_pat),
+                BehaviorObservation.behavior_label.ilike(like_pat),
+                BehaviorObservation.posture.ilike(like_pat),
+                BehaviorObservation.zone_name.ilike(like_pat),
+            )
+        )
+        ev_q = ev_q.filter(
+            or_(
+                EvidenceLedger.evidence_id.ilike(like_pat),
+                EvidenceLedger.incident_code.ilike(like_pat),
+                EvidenceLedger.camera_code.ilike(like_pat),
+            )
+        )
+
+    incidents = inc_q.order_by(Incident.created_at.desc()).limit(lim).all()
+    observations = obs_q.order_by(BehaviorObservation.observed_at.desc()).limit(lim).all()
+    evidence = ev_q.order_by(EvidenceLedger.block_number.desc()).limit(25).all()
+
+    # Build chronological camera journey trail for matched records
+    journey = []
+    seen_steps = set()
+    for o in sorted(observations, key=lambda x: x.observed_at):
+        step = (o.camera_code, o.global_track_id, o.behavior_label)
+        if step != seen_steps:
+            journey.append(
+                {
+                    "time": o.observed_at.isoformat(),
+                    "camera_code": o.camera_code,
+                    "track_id": o.global_track_id,
+                    "label": o.behavior_label,
+                    "zone": o.zone_name or "Open view",
+                    "type": "observation",
+                }
+            )
+            seen_steps = step
+    for inc in sorted(incidents, key=lambda x: x.created_at):
+        journey.append(
+            {
+                "time": inc.created_at.isoformat(),
+                "camera_code": inc.camera_code,
+                "track_id": inc.global_track_id,
+                "label": inc.activity_type,
+                "zone": inc.zone_name,
+                "risk_level": inc.risk_level,
+                "risk_score": inc.risk_score,
+                "type": "incident",
+            }
+        )
+    journey.sort(key=lambda x: x["time"])
+
+    # Also match live active tracks
+    live_matches = []
+    if pipeline_manager:
+        ql = query_str.lower()
+        for code, w in pipeline_manager.workers.items():
+            if camera_code and code != camera_code:
+                continue
+            for t in w.active_tracks:
+                hay = f"{code} {t.get('global_track_id', '')} {t.get('behavior_label', '')} {t.get('object_class', '')} {t.get('summary', '')}".lower()
+                if not ql or ql in hay:
+                    live_matches.append({"camera_code": code, **t})
+
+    cameras_seen = sorted({j["camera_code"] for j in journey} | {lm["camera_code"] for lm in live_matches})
+
+    return {
+        "query": query_str,
+        "cameras_touched": cameras_seen,
+        "live_matches": live_matches[:20],
+        "journey": journey[-40:],
+        "incidents": [
+            {
+                "id": r.id,
+                "incident_code": r.incident_code,
+                "camera_code": r.camera_code,
+                "global_track_id": r.global_track_id,
+                "activity_type": r.activity_type,
+                "zone_name": r.zone_name,
+                "risk_level": r.risk_level,
+                "risk_score": r.risk_score,
+                "ai_verdict": r.ai_verdict or "NEEDS_VERIFICATION",
+                "status": r.status,
+                "evidence_id": r.evidence_id,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in incidents
+        ],
+        "evidence": [
+            {
+                "evidence_id": e.evidence_id,
+                "incident_code": e.incident_code,
+                "camera_code": e.camera_code,
+                "block_number": e.block_number,
+                "tamper_status": e.tamper_status,
+            }
+            for e in evidence
+        ],
+    }
+
+
+@app.get("/api/ai/agents-status")
+def api_agents_status(db: Session = Depends(get_db)):
+    """Reports live status of AEGIS's 5-Agent pipeline, Context Agent, and Feedback/Learn loop."""
+    from app.ai.intelligence_engine import global_threat_correlator
+
+    active_cams = len(pipeline_manager.workers) if pipeline_manager else 0
+    active_tracks = pipeline_manager.get_telemetry_snapshot().get("total_active_tracks", 0) if pipeline_manager else 0
+    blocks = db.query(EvidenceLedger).count()
+    shift_ctx = get_shift_context()
+    fb = global_feedback_learner.get_summary()
+
+    return {
+        "shift_context": shift_ctx,
+        "feedback": fb,
+        "agents": [
+            {
+                "id": "perception",
+                "name": "Perception Agent",
+                "status": "ACTIVE" if detector.is_ready else "DEGRADED",
+                "detail": f"{detector.model_name} + {detector.pose_model_name} ({detector.accelerator})",
+            },
+            {
+                "id": "investigation",
+                "name": "Investigation & Re-ID Agent",
+                "status": "ACTIVE",
+                "detail": f"DeepSORT + 204-dim LAB/HSV/Edge Re-ID ({active_tracks} live tracks on {active_cams} cam)",
+            },
+            {
+                "id": "context_risk",
+                "name": "Context & Risk Agent",
+                "status": "ACTIVE",
+                "detail": f"{shift_ctx['label']} (+{shift_ctx['risk_bonus']} after-hours weight) • 8 attack chains",
+            },
+            {
+                "id": "validation",
+                "name": "Alert Validation Agent",
+                "status": "ACTIVE" if ollama_advisor.online else "FALLBACK",
+                "detail": f"Ollama local AI ({'Online' if ollama_advisor.online else 'Deterministic fallback'}) • {fb['learned_rules_count']} learned rules",
+            },
+            {
+                "id": "response_blockchain",
+                "name": "Response & Blockchain Agent",
+                "status": "ACTIVE",
+                "detail": f"8 response units • {blocks} sealed evidence block(s) (SHA-256 + ECDSA P-256)",
+            },
+        ],
+    }
+
+
+@app.post("/api/ai/feedback-profile/reset")
+def api_reset_feedback_profile():
+    global_feedback_learner.reset()
+    return {"reset": True}

@@ -1,72 +1,142 @@
 const API_BASE = '';
 
-export async function apiGet(path) {
-  const res = await fetch(`${API_BASE}${path}`);
-  if (!res.ok) throw new Error(await res.text());
+async function _handleResponse(res) {
+  if (!res.ok) {
+    let msg = `Request failed (${res.status})`;
+    try {
+      const text = await res.text();
+      if (text) {
+        try {
+          const parsed = JSON.parse(text);
+          msg = parsed.detail || text;
+        } catch {
+          msg = text;
+        }
+      }
+    } catch {
+      // keep default status message
+    }
+    throw new Error(msg);
+  }
   return res.json();
+}
+
+export async function apiGet(path) {
+  return _handleResponse(await fetch(`${API_BASE}${path}`));
 }
 
 export async function apiPost(path, body) {
-  const res = await fetch(`${API_BASE}${path}`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) throw new Error(await res.text());
-  return res.json();
+  return _handleResponse(
+    await fetch(`${API_BASE}${path}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+  );
 }
 
 export async function apiPut(path, body) {
-  const res = await fetch(`${API_BASE}${path}`, {
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) throw new Error(await res.text());
-  return res.json();
+  return _handleResponse(
+    await fetch(`${API_BASE}${path}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+  );
 }
 
 export async function apiPatch(path, body) {
-  const res = await fetch(`${API_BASE}${path}`, {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(body),
-  });
-  if (!res.ok) throw new Error(await res.text());
-  return res.json();
+  return _handleResponse(
+    await fetch(`${API_BASE}${path}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(body),
+    })
+  );
 }
 
 export async function apiDelete(path) {
-  const res = await fetch(`${API_BASE}${path}`, { method: 'DELETE' });
-  if (!res.ok) throw new Error(await res.text());
-  return res.json();
+  return _handleResponse(await fetch(`${API_BASE}${path}`, { method: 'DELETE' }));
 }
 
 export async function apiUploadForm(path, formData) {
-  const res = await fetch(`${API_BASE}${path}`, {
-    method: 'POST',
-    body: formData,
-  });
-  if (!res.ok) throw new Error(await res.text());
-  return res.json();
+  return _handleResponse(
+    await fetch(`${API_BASE}${path}`, {
+      method: 'POST',
+      body: formData,
+    })
+  );
 }
 
+// Auto-reconnecting WebSocket client with exponential backoff.
 export function createLiveSocket(onMessage) {
   const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
-  const ws = new WebSocket(`${proto}//${window.location.host}/ws/live`);
-  ws.onmessage = (evt) => {
-    try {
-      const msg = JSON.parse(evt.data);
-      onMessage(msg);
-    } catch {
-      // ignore malformed frames
+  const url = `${proto}//${window.location.host}/ws/live`;
+
+  let closedByUser = false;
+  let ws = null;
+  let pingTimer = null;
+  let reconnectTimer = null;
+  let retryDelayMs = 1500;
+
+  const cleanupTimers = () => {
+    if (pingTimer) {
+      clearInterval(pingTimer);
+      pingTimer = null;
+    }
+    if (reconnectTimer) {
+      clearTimeout(reconnectTimer);
+      reconnectTimer = null;
     }
   };
-  const pingInterval = setInterval(() => {
-    if (ws.readyState === WebSocket.OPEN) {
-      ws.send('ping');
-    }
-  }, 15000);
-  ws.onclose = () => clearInterval(pingInterval);
-  return ws;
+
+  const connect = () => {
+    if (closedByUser) return;
+    ws = new WebSocket(url);
+
+    ws.onopen = () => {
+      retryDelayMs = 1500;
+      if (pingTimer) clearInterval(pingTimer);
+      pingTimer = setInterval(() => {
+        if (ws && ws.readyState === WebSocket.OPEN) {
+          ws.send('ping');
+        }
+      }, 15000);
+    };
+
+    ws.onmessage = (evt) => {
+      try {
+        onMessage(JSON.parse(evt.data));
+      } catch {
+        // ignore malformed frames
+      }
+    };
+
+    ws.onclose = () => {
+      if (pingTimer) {
+        clearInterval(pingTimer);
+        pingTimer = null;
+      }
+      if (!closedByUser) {
+        reconnectTimer = setTimeout(connect, retryDelayMs);
+        retryDelayMs = Math.min(15000, Math.round(retryDelayMs * 1.6));
+      }
+    };
+
+    ws.onerror = () => {
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        ws.close();
+      }
+    };
+  };
+
+  connect();
+
+  return {
+    close() {
+      closedByUser = true;
+      cleanupTimers();
+      if (ws) ws.close();
+    },
+  };
 }

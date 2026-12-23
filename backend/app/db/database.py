@@ -36,10 +36,22 @@ def _create_engine_with_fallback():
             settings.sqlite_fallback_url,
         )
         ACTIVE_DB_ENGINE_NAME = "sqlite (postgres-ready)"
-        return create_engine(
+        sq_engine = create_engine(
             settings.sqlite_fallback_url,
-            connect_args={"check_same_thread": False},
+            connect_args={"check_same_thread": False, "timeout": 15},
         )
+        from sqlalchemy import event
+
+        @event.listens_for(sq_engine, "connect")
+        def _set_sqlite_pragmas(dbapi_conn, _conn_record):
+            cur = dbapi_conn.cursor()
+            cur.execute("PRAGMA journal_mode=WAL;")
+            cur.execute("PRAGMA synchronous=NORMAL;")
+            cur.execute("PRAGMA busy_timeout=5000;")
+            cur.execute("PRAGMA foreign_keys=ON;")
+            cur.close()
+
+        return sq_engine
 
 
 engine = _create_engine_with_fallback()
@@ -109,6 +121,16 @@ def _migrate_incident_columns():
             if col_name not in existing:
                 conn.execute(text(f"ALTER TABLE incidents ADD COLUMN {col_name} {col_type}"))
                 logger.info("Migrated incidents table: added column %s.", col_name)
+        # Ensure fast query indexes exist across high-churn surveillance tables
+        for stmt in (
+            "CREATE INDEX IF NOT EXISTS idx_incidents_created_at ON incidents (created_at)",
+            "CREATE INDEX IF NOT EXISTS idx_alerts_ack_created ON alerts (acknowledged, created_at)",
+            "CREATE INDEX IF NOT EXISTS idx_beh_cam_time ON behavior_observations (camera_code, observed_at)",
+        ):
+            try:
+                conn.execute(text(stmt))
+            except Exception:
+                pass
 
 
 def init_db():

@@ -2,6 +2,7 @@ import base64
 import hashlib
 import json
 import logging
+import threading
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
@@ -46,6 +47,7 @@ class FabricEvidenceService:
         self.priv_key_path = self.key_dir / "command_msp_ecdsa.pem"
         self.pub_key_path = self.key_dir / "command_msp_ecdsa_pub.pem"
         self._private_key, self._public_key_pem = self._load_or_create_keys()
+        self._chain_lock = threading.Lock()
 
     def _load_or_create_keys(self) -> Tuple[ec.EllipticCurvePrivateKey, str]:
         if self.priv_key_path.exists() and self.pub_key_path.exists():
@@ -139,16 +141,41 @@ class FabricEvidenceService:
         metadata_sha256 = _sha256_str(payload_canonical)
         merkle_root = _compute_merkle_root(video_sha256, frame_sha256, metadata_sha256)
 
-        last_block = db.query(EvidenceLedger).order_by(EvidenceLedger.block_number.desc()).first()
-        block_number = (last_block.block_number + 1) if last_block else 1
-        prev_block_hash = last_block.block_hash if last_block else ("0" * 64)
+        with self._chain_lock:
+            last_block = db.query(EvidenceLedger).order_by(EvidenceLedger.block_number.desc()).first()
+            block_number = (last_block.block_number + 1) if last_block else 1
+            prev_block_hash = last_block.block_hash if last_block else ("0" * 64)
 
-        tx_id = f"fabric-tx-{uuid.uuid4().hex[:16]}"
-        block_header = f"{block_number}|{prev_block_hash}|{tx_id}|{merkle_root}|{payload_obj['recorded_at']}"
-        block_hash = _sha256_str(block_header)
-        signature = self._sign(block_hash)
+            tx_id = f"fabric-tx-{uuid.uuid4().hex[:16]}"
+            block_header = f"{block_number}|{prev_block_hash}|{tx_id}|{merkle_root}|{payload_obj['recorded_at']}"
+            block_hash = _sha256_str(block_header)
+            signature = self._sign(block_hash)
 
-        fabric_mode = settings.fabric_mode
+            record = EvidenceLedger(
+                evidence_id=evidence_id,
+                incident_code=incident_code,
+                camera_code=camera_code,
+                tx_id=tx_id,
+                block_number=block_number,
+                prev_block_hash=prev_block_hash,
+                block_hash=block_hash,
+                merkle_root=merkle_root,
+                video_sha256=video_sha256,
+                frame_sha256=frame_sha256,
+                metadata_sha256=metadata_sha256,
+                signature_ecdsa=signature,
+                public_key_pem=self._public_key_pem,
+                fabric_channel=settings.fabric_channel,
+                fabric_chaincode=settings.fabric_chaincode,
+                fabric_mode=settings.fabric_mode,
+                payload_json=payload_canonical,
+                verified_count=1,
+                tamper_status="VERIFIED",
+            )
+            db.add(record)
+            db.commit()
+            db.refresh(record)
+
         if settings.fabric_gateway_url:
             try:
                 async with httpx.AsyncClient(timeout=4.0) as client:
@@ -161,34 +188,11 @@ class FabricEvidenceService:
                         },
                     )
                     if resp.status_code < 300:
-                        fabric_mode = "hyperledger-fabric-gateway"
+                        record.fabric_mode = "hyperledger-fabric-gateway"
+                        db.commit()
             except Exception as exc:
                 logger.warning("Fabric gateway unreachable (%s); anchored on local cryptographic ledger.", exc)
 
-        record = EvidenceLedger(
-            evidence_id=evidence_id,
-            incident_code=incident_code,
-            camera_code=camera_code,
-            tx_id=tx_id,
-            block_number=block_number,
-            prev_block_hash=prev_block_hash,
-            block_hash=block_hash,
-            merkle_root=merkle_root,
-            video_sha256=video_sha256,
-            frame_sha256=frame_sha256,
-            metadata_sha256=metadata_sha256,
-            signature_ecdsa=signature,
-            public_key_pem=self._public_key_pem,
-            fabric_channel=settings.fabric_channel,
-            fabric_chaincode=settings.fabric_chaincode,
-            fabric_mode=fabric_mode,
-            payload_json=payload_canonical,
-            verified_count=1,
-            tamper_status="VERIFIED",
-        )
-        db.add(record)
-        db.commit()
-        db.refresh(record)
         return record
 
     def verify_evidence(
@@ -207,16 +211,28 @@ class FabricEvidenceService:
         clip_name = payload.get("clip_file")
         frame_name = payload.get("keyframe_file")
 
-        clip_path = (settings.evidence_dir / clip_name) if clip_name else None
-        frame_path = (settings.evidence_dir / frame_name) if frame_name else None
+        clip_path = (settings.evidence_dir / Path(clip_name).name) if clip_name else None
+        frame_path = (settings.evidence_dir / Path(frame_name).name) if frame_name else None
 
-        actual_frame_hash = _sha256_bytes(frame_path.read_bytes()) if (frame_path and frame_path.exists()) else rec.frame_sha256
-        actual_video_hash = _sha256_bytes(clip_path.read_bytes()) if (clip_path and clip_path.exists()) else actual_frame_hash
+        # Missing evidence files MUST fail verification rather than silently passing!
+        frame_missing = bool(frame_name and (frame_path is None or not frame_path.exists()))
+        clip_missing = bool(clip_name and (clip_path is None or not clip_path.exists()))
+
+        actual_frame_hash = (
+            "MISSING_FILE"
+            if frame_missing
+            else (_sha256_bytes(frame_path.read_bytes()) if frame_path and frame_path.exists() else rec.frame_sha256)
+        )
+        actual_video_hash = (
+            "MISSING_FILE"
+            if clip_missing
+            else (_sha256_bytes(clip_path.read_bytes()) if clip_path and clip_path.exists() else actual_frame_hash)
+        )
 
         if custom_video_sha256:
             actual_video_hash = custom_video_sha256.strip()
         if simulate_tamper:
-            # Flip last hex chars to demonstrate cryptographic mismatch detection
+            # Flip leading hex chars to demonstrate cryptographic mismatch detection
             actual_video_hash = ("deadbeef" + actual_video_hash[8:])
 
         actual_meta_hash = _sha256_str(rec.payload_json)
@@ -234,15 +250,18 @@ class FabricEvidenceService:
         merkle_ok = expected_merkle == rec.merkle_root
         is_authentic = bool(video_ok and frame_ok and merkle_ok and sig_ok and chain_ok)
 
-        rec.verified_count += 1
-        rec.tamper_status = "VERIFIED" if is_authentic else "TAMPERED"
-        db.commit()
+        # Do NOT permanently mark a real evidence block as TAMPERED during a drill/simulation
+        if not simulate_tamper and not custom_video_sha256:
+            rec.verified_count += 1
+            rec.tamper_status = "VERIFIED" if is_authentic else "TAMPERED"
+            db.commit()
 
         return {
             "evidence_id": rec.evidence_id,
             "incident_code": rec.incident_code,
             "block_number": rec.block_number,
             "tx_id": rec.tx_id,
+            "simulated": simulate_tamper,
             "is_authentic": is_authentic,
             "tamper_detected": not is_authentic,
             "checks": {
@@ -259,8 +278,10 @@ class FabricEvidenceService:
             "merkle_root": rec.merkle_root,
             "verified_at": datetime.now(timezone.utc).isoformat(),
             "message": (
-                "AUTHENTIC: Video clip, keyframe, ECDSA signature, and Hyperledger Fabric Merkle chain verified."
+                "SIMULATED TAMPER DETECTED (Drill only — original evidence remains intact)."
+                if (simulate_tamper and not is_authentic)
+                else "AUTHENTIC: Video clip, keyframe, ECDSA signature, and Merkle chain verified."
                 if is_authentic
-                else "TAMPERING DETECTED: Cryptographic hash/Merkle mismatch against immutable Fabric ledger!"
+                else "TAMPERING DETECTED: Missing file or hash mismatch against immutable ledger!"
             ),
         }

@@ -23,6 +23,7 @@ import {
   X,
 } from 'lucide-react';
 import { apiDelete, apiGet, apiPost, apiPut, apiUploadForm } from '../api';
+import { BEHAVIOR_LABELS } from '../humanize';
 import IntelligenceDossierCard from './IntelligenceDossierCard';
 
 const SOURCE_TABS = [
@@ -40,6 +41,7 @@ const BEHAVIOR_BADGE = {
   ARM_EXTENDED: 'bg-orange-500/20 border-orange-500/60 text-orange-200',
   LEANING_LOW: 'bg-amber-500/20 border-amber-500/50 text-amber-200',
   SPRINTING: 'bg-red-500/20 border-red-500/50 text-red-200',
+  RECON_SCANNING: 'bg-orange-500/20 border-orange-500/60 text-orange-200',
   PACING_ERRATIC: 'bg-amber-500/20 border-amber-500/50 text-amber-200',
   LOITERING: 'bg-yellow-500/20 border-yellow-500/50 text-yellow-200',
   WALKING: 'bg-emerald-500/15 border-emerald-500/40 text-emerald-200',
@@ -62,6 +64,7 @@ const CameraCard = React.memo(function CameraCard({
   onEditZones,
   onOpenReport,
   onExpand,
+  onRestart,
   onDelete,
   onAskVision,
   visionLoading,
@@ -72,6 +75,7 @@ const CameraCard = React.memo(function CameraCard({
   const aiFps = camTele?.ai_fps ?? 0;
   const status = camTele?.status || cam.status;
   const nightMode = camTele?.night_mode ?? cam.night_mode;
+  const integrityStatus = camTele?.camera_integrity_status || 'CLEAR';
   const liveSummary = camTele?.live_summary || 'Area clear. Scanning optical sector...';
   const personTracks = tracks.filter((t) => t.object_class === 'person');
   const otherTracks = tracks.filter((t) => t.object_class !== 'person');
@@ -109,6 +113,18 @@ const CameraCard = React.memo(function CameraCard({
               <Moon className="w-3 h-3" /> NIGHT-CLAHE
             </span>
           )}
+          {integrityStatus !== 'CLEAR' && integrityStatus !== 'NO_FRAME' && (
+            <span
+              title={camTele?.camera_integrity_note || integrityStatus}
+              className={`inline-flex items-center gap-1 rounded-md px-2 py-0.5 border font-bold ${
+                integrityStatus === 'OBSTRUCTED_DARK' || integrityStatus === 'OVEREXPOSED_GLARE' || integrityStatus === 'FROZEN'
+                  ? 'bg-red-500/20 text-red-300 border-red-500/50 animate-pulse'
+                  : 'bg-amber-500/15 text-amber-300 border-amber-500/40'
+              }`}
+            >
+              {integrityStatus.replace('OBSTRUCTED_', '').replace('OVEREXPOSED_', '')}
+            </span>
+          )}
           <span className="rounded-md bg-slate-900 border border-slate-800 px-2 py-0.5 text-slate-200">
             {fps.toFixed(0)} FPS <span className="text-cyan-400">({aiFps.toFixed(1)} AI)</span>
           </span>
@@ -134,6 +150,13 @@ const CameraCard = React.memo(function CameraCard({
             <Maximize2 className="w-3.5 h-3.5" />
           </button>
           <button
+            onClick={() => onRestart(cam.camera_code)}
+            title="Reconnect / Restart Camera Feed"
+            className="p-1.5 rounded-lg border border-transparent hover:border-emerald-500/40 hover:bg-emerald-500/10 text-emerald-300 transition"
+          >
+            <RefreshCw className="w-3.5 h-3.5" />
+          </button>
+          <button
             onClick={() => onDelete(cam.camera_code)}
             title="Disconnect Camera"
             className="p-1.5 rounded-lg border border-transparent hover:border-red-500/40 hover:bg-red-500/10 text-slate-400 hover:text-red-300 transition"
@@ -153,23 +176,55 @@ const CameraCard = React.memo(function CameraCard({
       </div>
 
       {/* Plain-English Situation Summary & Structured Person Telemetry */}
-      <div className="p-3.5 space-y-3 bg-slate-950/60 border-t border-slate-800/80">
-        <div className="flex items-start justify-between gap-3 rounded-xl border border-emerald-500/25 bg-emerald-950/15 px-3.5 py-2.5">
-          <div className="text-xs text-slate-100 leading-relaxed">
-            <span className="inline-block font-mono text-[10px] uppercase tracking-wider text-emerald-400 font-bold mr-2">
-              LIVE AI SUMMARY //
-            </span>
-            {liveSummary}
-          </div>
-          <button
-            disabled={visionLoading}
-            onClick={() => onAskVision(cam.camera_code)}
-            className="shrink-0 inline-flex items-center gap-1.5 rounded-lg border border-cyan-500/40 bg-cyan-500/15 px-2.5 py-1.5 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50 transition"
-          >
-            <BrainCircuit className={`w-3.5 h-3.5 ${visionLoading ? 'animate-spin' : ''}`} />
-            {visionLoading ? 'Deep Analysis...' : 'Deep AI Check'}
-          </button>
-        </div>
+      <div className="p-4 space-y-3.5 bg-slate-950/60 border-t border-slate-800/80">
+        {(() => {
+          const hasHigh = personTracks.some(
+            (t) => t.has_weapon || t.behavior_label === 'PERSON_DOWN' || t.behavior_label === 'SPRINTING'
+          );
+          const hasCaution =
+            !hasHigh &&
+            personTracks.some(
+              (t) =>
+                ['CROUCHING', 'HANDS_RAISED', 'ARM_EXTENDED', 'RECON_SCANNING', 'PACING_ERRATIC', 'LOITERING'].includes(
+                  t.behavior_label
+                ) || t.has_phone_object
+            );
+          const stripCls = hasHigh
+            ? 'border-red-500/40 bg-red-950/25'
+            : hasCaution
+              ? 'border-amber-500/35 bg-amber-950/20'
+              : 'border-emerald-500/25 bg-emerald-950/15';
+          const pillCls = hasHigh
+            ? 'bg-red-500/25 border-red-500/50 text-red-200'
+            : hasCaution
+              ? 'bg-amber-500/20 border-amber-500/45 text-amber-200'
+              : 'bg-emerald-500/20 border-emerald-500/45 text-emerald-200';
+          const pillTxt = hasHigh ? 'ALERT' : hasCaution ? 'CAUTION' : 'ALL CLEAR';
+
+          return (
+            <div className={`flex flex-wrap sm:flex-nowrap items-start justify-between gap-3 rounded-xl border px-3.5 py-2.5 ${stripCls}`}>
+              <div className="space-y-1 min-w-0">
+                <div className="flex items-center gap-2">
+                  <span className={`rounded-md border px-1.5 py-0.2 text-[9px] font-mono font-bold tracking-wider ${pillCls}`}>
+                    {pillTxt}
+                  </span>
+                  <span className="font-mono text-[10px] uppercase tracking-wider text-slate-400">
+                    Live Scene Summary
+                  </span>
+                </div>
+                <p className="text-xs text-slate-100 leading-relaxed">{liveSummary}</p>
+              </div>
+              <button
+                disabled={visionLoading}
+                onClick={() => onAskVision(cam.camera_code)}
+                className="shrink-0 inline-flex items-center gap-1.5 rounded-xl border border-cyan-500/45 bg-cyan-500/15 px-3 py-1.5 text-[11px] font-semibold text-cyan-200 hover:bg-cyan-500/25 disabled:opacity-50 transition"
+              >
+                <BrainCircuit className={`w-3.5 h-3.5 ${visionLoading ? 'animate-spin' : ''}`} />
+                {visionLoading ? 'Analyzing…' : 'Deep AI Check'}
+              </button>
+            </div>
+          );
+        })()}
 
         {visionNote?.dossier ? (
           <IntelligenceDossierCard dossier={visionNote.dossier} modelUsed={visionNote.model} compact />
@@ -185,58 +240,106 @@ const CameraCard = React.memo(function CameraCard({
         {/* Per-Person Behavioral Telemetry Cards */}
         {personTracks.length > 0 && (
           <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-            {personTracks.map((t) => (
-              <div
-                key={`${cam.camera_code}-${t.local_track_id}`}
-                className="rounded-xl border border-slate-800 bg-slate-900/80 p-3 space-y-2"
-              >
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex items-center gap-1.5 font-mono text-xs font-bold text-white">
-                    <UserCheck className="w-3.5 h-3.5 text-emerald-400" />
-                    {t.global_track_id}
-                  </div>
-                  <span
-                    className={`rounded-md border px-2 py-0.5 text-[10px] font-mono font-bold ${
-                      BEHAVIOR_BADGE[t.behavior_label] || BEHAVIOR_BADGE.STANDING
-                    }`}
-                  >
-                    {t.behavior_label}
-                  </span>
-                </div>
+            {personTracks.map((t) => {
+              const isHigh = t.has_weapon || t.behavior_label === 'PERSON_DOWN' || t.behavior_label === 'SPRINTING';
+              const isWatch =
+                !isHigh &&
+                (['CROUCHING', 'HANDS_RAISED', 'ARM_EXTENDED', 'RECON_SCANNING', 'PACING_ERRATIC', 'LOITERING'].includes(
+                  t.behavior_label
+                ) ||
+                  t.has_phone_object ||
+                  t.head_scan_transitions >= 2);
+              const accentBorder = isHigh
+                ? 'border-l-red-500'
+                : isWatch
+                  ? 'border-l-amber-400'
+                  : 'border-l-emerald-400';
 
-                {/* Confidence Bar */}
-                <div className="space-y-1">
-                  <div className="flex justify-between text-[10px] font-mono text-slate-400">
-                    <span>Detection Confidence</span>
-                    <span className="text-emerald-300">{Math.round((t.confidence || 0) * 100)}%</span>
-                  </div>
-                  <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
-                    <div
-                      className="h-full bg-gradient-to-r from-emerald-500 to-cyan-400"
-                      style={{ width: `${Math.min(100, Math.round((t.confidence || 0) * 100))}%` }}
-                    />
-                  </div>
-                </div>
+              const chips = [];
+              if (t.has_weapon) chips.push({ label: 'WEAPON', cls: 'bg-red-500/25 border-red-500/50 text-red-200' });
+              if (t.has_phone_object && t.front_recording_stance)
+                chips.push({ label: 'FILMING', cls: 'bg-amber-500/20 border-amber-500/45 text-amber-200' });
+              else if (t.has_phone_object)
+                chips.push({ label: 'PHONE', cls: 'bg-cyan-500/15 border-cyan-500/40 text-cyan-200' });
+              if (t.head_scan_transitions >= 2)
+                chips.push({ label: `SCAN ${t.head_scan_transitions}x`, cls: 'bg-orange-500/20 border-orange-500/45 text-orange-200' });
+              if (t.wrist_speed_norm >= 1.65)
+                chips.push({ label: 'AGITATED', cls: 'bg-red-500/20 border-red-500/40 text-red-200' });
+              if (t.has_bag) chips.push({ label: 'BAG', cls: 'bg-slate-800 border-slate-700 text-slate-200' });
+              if (t.wrist_near_waist)
+                chips.push({ label: 'WAIST/POCKET', cls: 'bg-amber-500/15 border-amber-500/35 text-amber-200' });
+              if (t.hand_near_ear && !t.has_phone_object)
+                chips.push({ label: 'HAND/FACE', cls: 'bg-slate-800 border-slate-700 text-slate-300' });
+              if (t.zone_name)
+                chips.push({ label: t.zone_name, cls: 'bg-purple-500/15 border-purple-500/40 text-purple-200' });
 
-                <div className="grid grid-cols-2 gap-1.5 text-[11px] font-mono text-slate-300 pt-0.5">
-                  <div className="flex items-center gap-1">
-                    <Compass className="w-3 h-3 text-cyan-400" />
-                    {(t.movement_dir || 'STATIONARY').replace('MOVING_', '')}
+              const confPct = Math.min(100, Math.round((t.confidence || 0) * 100));
+
+              return (
+                <div
+                  key={`${cam.camera_code}-${t.local_track_id}`}
+                  className={`rounded-xl border border-slate-800/90 border-l-4 ${accentBorder} bg-slate-900/75 p-3 space-y-2.5`}
+                >
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex items-center gap-1.5 font-mono text-xs font-bold text-white">
+                      <UserCheck className="w-3.5 h-3.5 text-emerald-400" />
+                      {t.global_track_id}
+                    </div>
+                    <span
+                      className={`rounded-md border px-2 py-0.5 text-[10px] font-semibold ${
+                        BEHAVIOR_BADGE[t.behavior_label] || BEHAVIOR_BADGE.STANDING
+                      }`}
+                    >
+                      {BEHAVIOR_LABELS[t.behavior_label] || t.behavior_label}
+                    </span>
                   </div>
-                  <div className="flex items-center gap-1">
-                    <Eye className="w-3 h-3 text-amber-400" />
-                    {(t.head_yaw || 'FORWARD').replace('LOOKING_', 'LOOK ')}
+
+                  {/* Confidence Bar */}
+                  <div className="space-y-1">
+                    <div className="flex justify-between text-[10px] font-mono text-slate-400 tabular-nums">
+                      <span>Confidence</span>
+                      <span className="text-emerald-300 font-semibold">{confPct}%</span>
+                    </div>
+                    <div className="h-1.5 rounded-full bg-slate-800 overflow-hidden">
+                      <div
+                        className="h-full bg-gradient-to-r from-emerald-500 to-cyan-400 rounded-full"
+                        style={{ width: `${confPct}%` }}
+                      />
+                    </div>
                   </div>
-                  <div className="flex items-center gap-1">
-                    <Timer className="w-3 h-3 text-emerald-400" />
-                    {t.dwell_seconds}s in view
+
+                  {/* Scannable 3-column Metric Row */}
+                  <div className="grid grid-cols-3 gap-1.5 text-[10px] font-mono text-slate-300 tabular-nums">
+                    <div className="rounded-lg bg-slate-950/60 border border-slate-800/80 px-2 py-1 flex items-center gap-1 truncate">
+                      <Compass className="w-3 h-3 text-cyan-400 shrink-0" />
+                      <span className="truncate">{(t.movement_dir || 'STATIC').replace('MOVING_', '')}</span>
+                    </div>
+                    <div className="rounded-lg bg-slate-950/60 border border-slate-800/80 px-2 py-1 flex items-center gap-1 truncate">
+                      <Eye className="w-3 h-3 text-amber-400 shrink-0" />
+                      <span className="truncate">{(t.head_yaw || 'FWD').replace('LOOKING_', '').replace('FORWARD', 'FWD')}</span>
+                    </div>
+                    <div className="rounded-lg bg-slate-950/60 border border-slate-800/80 px-2 py-1 flex items-center gap-1 truncate">
+                      <Timer className="w-3 h-3 text-emerald-400 shrink-0" />
+                      <span>{t.dwell_seconds}s</span>
+                    </div>
                   </div>
-                  <div className="truncate text-right text-slate-400">
-                    {t.has_phone_object ? '📱 Phone' : t.hand_near_ear ? '✋ Hand/Face' : t.has_bag ? '🎒 Bag' : t.zone_name || 'Open View'}
-                  </div>
+
+                  {/* Multi-Flag Behavior Chips */}
+                  {chips.length > 0 && (
+                    <div className="flex flex-wrap gap-1 pt-0.5">
+                      {chips.map((c, idx) => (
+                        <span
+                          key={idx}
+                          className={`rounded-md border px-1.5 py-0.5 text-[9px] font-mono font-bold tracking-wide ${c.cls}`}
+                        >
+                          {c.label}
+                        </span>
+                      ))}
+                    </div>
+                  )}
                 </div>
-              </div>
-            ))}
+              );
+            })}
           </div>
         )}
 
@@ -374,6 +477,15 @@ export default function CameraGrid({ cameras, telemetry, onCameraChanged, onOpen
     }
   };
 
+  const handleRestartCamera = async (cameraCode) => {
+    try {
+      await apiPost(`/api/cameras/${cameraCode}/restart`, {});
+      onToast(`Reconnecting ${cameraCode}…`);
+    } catch (err) {
+      onToast(`Could not restart ${cameraCode}: ${err.message}`, true);
+    }
+  };
+
   const handleDeleteCamera = async (cameraCode) => {
     try {
       await apiDelete(`/api/cameras/${cameraCode}`);
@@ -476,6 +588,7 @@ export default function CameraGrid({ cameras, telemetry, onCameraChanged, onOpen
               }}
               onOpenReport={onOpenReport}
               onExpand={setFocusedCam}
+              onRestart={handleRestartCamera}
               onDelete={handleDeleteCamera}
               onAskVision={handleAskVision}
               visionLoading={Boolean(visionBusy[cam.camera_code])}

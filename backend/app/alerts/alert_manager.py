@@ -56,6 +56,20 @@ class AlertHub:
 def route_recipient_unit(activity_type: str, risk_level: str) -> str:
     if activity_type == "UNATTENDED_OBJECT":
         return "EOD_BOMB_DISPOSAL_SQUAD"
+    if activity_type == "FIRE_OR_SMOKE_DETECTED":
+        return "FIRE_AND_EMERGENCY_UNIT"
+    if activity_type == "CAMERA_TAMPERING":
+        return "TECHNICAL_SECURITY_UNIT"
+    if activity_type in ("RAPID_COLLAPSE", "PERSON_DOWN"):
+        return "QRF_AND_MEDICAL_TEAM"
+    if activity_type in (
+        "ALTERCATION_SUSPECTED", "WEAPON_DETECTED", "TAILGATING_SUSPECTED",
+        "THEFT_SNATCH_AND_RUN", "SURRENDER_OR_HOLDUP", "BREAK_IN_PRYING",
+        "MASKED_SUSPECT_DETECTED", "OBJECT_DISPLACEMENT_THEFT",
+    ):
+        return "QRF_RAPID_RESPONSE_TEAM"
+    if activity_type in ("PICKPOCKET_PROXIMITY", "CONCEALMENT_SUSPECTED", "PROLONGED_CASING", "FLEEING_SCENE"):
+        return "SECURITY_INTERCEPTION_PATROL"
     if risk_level == "HIGH":
         return "QRF_RAPID_RESPONSE_TEAM"
     if risk_level == "MEDIUM":

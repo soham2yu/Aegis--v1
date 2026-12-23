@@ -1,3 +1,4 @@
+import math
 import time
 import threading
 from collections import Counter, deque
@@ -6,7 +7,7 @@ from typing import Deque, Dict, List, Optional, Tuple
 import numpy as np
 from deep_sort_realtime.deepsort_tracker import DeepSort
 
-from app.ai.detector import Detection, VEHICLE_CLASSES, classify_pose_posture
+from app.ai.detector import Detection, VEHICLE_CLASSES, analyze_pose_details, box_iou
 
 
 @dataclass
@@ -30,6 +31,10 @@ class TrackState:
     posture: str = "UPRIGHT"
     head_yaw: str = "FORWARD"
     hand_near_ear: bool = False
+    front_recording_stance: bool = False
+    wrist_near_waist: bool = False
+    torso_angle_deg: float = 90.0
+    knee_angle_deg: float = 180.0
     behavior_label: str = "STANDING"
     keypoints: Optional[np.ndarray] = None
     baseline_shoulder_y: Optional[float] = None
@@ -37,10 +42,27 @@ class TrackState:
     has_phone_object: bool = False
     has_bag: bool = False
     has_weapon: bool = False
+    owner_track_id: Optional[str] = None
+    original_owner_id: Optional[str] = None
+    anchor_center_norm: Optional[Tuple[float, float]] = None
+    posture_since_ts: float = 0.0
+    posture_dwell_seconds: float = 0.0
+    baseline_speed_norm: float = 0.02
+    high_speed_streak: int = 0
+    head_scan_transitions: int = 0
+    wrist_speed_norm: float = 0.0
+    fall_velocity: float = 0.0
+    posture_changes_count: int = 0
+    frame_w: int = 640
+    frame_h: int = 480
     cameras_visited: List[str] = field(default_factory=list)
-    trajectory: Deque[Tuple[float, float, float]] = field(default_factory=lambda: deque(maxlen=150))
+    trajectory: Deque[Tuple[float, float, float]] = field(default_factory=lambda: deque(maxlen=180))
     area_history: Deque[float] = field(default_factory=lambda: deque(maxlen=24))
-    posture_history: Deque[str] = field(default_factory=lambda: deque(maxlen=5))
+    height_history: Deque[Tuple[float, float]] = field(default_factory=lambda: deque(maxlen=24))
+    posture_history: Deque[str] = field(default_factory=lambda: deque(maxlen=7))
+    posture_change_ts: Deque[float] = field(default_factory=lambda: deque(maxlen=30))
+    yaw_history: Deque[Tuple[str, float]] = field(default_factory=lambda: deque(maxlen=60))
+    wrist_history: Deque[Tuple[Tuple[float, float], Tuple[float, float], float, float]] = field(default_factory=lambda: deque(maxlen=12))
 
 
 @dataclass
@@ -54,7 +76,7 @@ class ReIDEntry:
 
 
 class CrossCameraReID:
-    def __init__(self, similarity_threshold: float = 0.80, gallery_ttl_sec: float = 60.0):
+    def __init__(self, similarity_threshold: float = 0.78, gallery_ttl_sec: float = 120.0):
         self.similarity_threshold = similarity_threshold
         self.gallery_ttl_sec = gallery_ttl_sec
         self._lock = threading.Lock()
@@ -116,7 +138,7 @@ class CrossCameraReID:
                             }
                         )
                     entry.last_camera = camera_code
-                    if embedding is not None and np.linalg.norm(embedding) > 1e-6:
+                    if embedding is not None and entry.embedding.shape == embedding.shape and np.linalg.norm(embedding) > 1e-6:
                         blended = 0.75 * entry.embedding + 0.25 * embedding
                         norm = float(np.linalg.norm(blended))
                         if norm > 1e-6:
@@ -130,6 +152,8 @@ class CrossCameraReID:
                     if entry.last_camera == camera_code:
                         continue
                     if not self._class_compatible(entry.object_class, object_class):
+                        continue
+                    if entry.embedding.shape != embedding.shape:
                         continue
                     sim = float(np.dot(embedding, entry.embedding))
                     if sim >= self.similarity_threshold and sim > best_sim:
@@ -235,14 +259,21 @@ class CameraTracker:
             cls_name = trk.get_det_class() or "person"
             conf = float(trk.get_det_conf() or 0.75)
 
+            # Class-aware IoU + normalized center distance matching prevents bag/phone from stealing person embeddings
             best_det: Optional[Detection] = None
-            best_dist = 1e9
+            best_match_score = -1.0
+            trk_diag = max(1.0, math.hypot(x2 - x1, y2 - y1))
+            trk_cx, trk_cy = (x1 + x2) * 0.5, (y1 + y2) * 0.5
             for det in detections:
-                dx = ((det.bbox_xyxy[0] + det.bbox_xyxy[2]) * 0.5) - ((x1 + x2) * 0.5)
-                dy = ((det.bbox_xyxy[1] + det.bbox_xyxy[3]) * 0.5) - ((y1 + y2) * 0.5)
-                d = dx * dx + dy * dy
-                if d < best_dist:
-                    best_dist = d
+                if not CrossCameraReID._class_compatible(det.class_name, cls_name):
+                    continue
+                iou = box_iou((x1, y1, x2, y2), det.bbox_xyxy)
+                dcx = (det.bbox_xyxy[0] + det.bbox_xyxy[2]) * 0.5
+                dcy = (det.bbox_xyxy[1] + det.bbox_xyxy[3]) * 0.5
+                norm_d = math.hypot(dcx - trk_cx, dcy - trk_cy) / trk_diag
+                score = (0.70 * iou) + (0.30 * max(0.0, 1.0 - norm_d))
+                if (iou >= 0.15 or norm_d < 0.6) and score > best_match_score:
+                    best_match_score = score
                     best_det = det
 
             best_emb = best_det.embedding if best_det else None
@@ -250,6 +281,11 @@ class CameraTracker:
             raw_posture = best_det.posture if (best_det and best_det.class_name == "person") else "UPRIGHT"
             head_yaw = best_det.head_yaw if (best_det and best_det.class_name == "person") else "FORWARD"
             hand_near_ear = best_det.hand_near_ear if (best_det and best_det.class_name == "person") else False
+            front_rec = best_det.front_recording_stance if (best_det and best_det.class_name == "person") else False
+            w_waist = best_det.wrist_near_waist if (best_det and best_det.class_name == "person") else False
+            torso_ang = best_det.torso_angle_deg if (best_det and best_det.class_name == "person") else 90.0
+            knee_ang = best_det.knee_angle_deg if (best_det and best_det.class_name == "person") else 180.0
+            height_norm = (y2 - y1) / max(1.0, float(h_img))
 
             global_id, cameras_visited = self.reid.resolve(
                 camera_code=self.camera_code,
@@ -279,6 +315,15 @@ class CameraTracker:
                     posture=raw_posture,
                     head_yaw=head_yaw,
                     hand_near_ear=hand_near_ear,
+                    front_recording_stance=front_rec,
+                    wrist_near_waist=w_waist,
+                    torso_angle_deg=torso_ang,
+                    knee_angle_deg=knee_ang,
+                    anchor_center_norm=(cx, cy),
+                    posture_since_ts=ts,
+                    posture_dwell_seconds=0.0,
+                    frame_w=w_img,
+                    frame_h=h_img,
                     keypoints=raw_kpt,
                     cameras_visited=cameras_visited,
                 )
@@ -287,9 +332,13 @@ class CameraTracker:
                 state.posture_history.append(raw_posture)
                 state.trajectory.append((cx, cy, ts))
                 state.area_history.append(area_norm)
+                state.height_history.append((height_norm, ts))
+                if head_yaw in ("LOOKING_LEFT", "LOOKING_RIGHT"):
+                    state.yaw_history.append((head_yaw, ts))
                 self.tracks[local_id] = state
             else:
                 state = prev
+                prev_posture = state.posture
                 state.global_track_id = global_id
                 state.object_class = cls_name
                 state.confidence = conf
@@ -299,7 +348,15 @@ class CameraTracker:
                 state.last_seen_ts = ts
                 state.dwell_seconds = ts - state.first_seen_ts
                 state.head_yaw = head_yaw
+                state.front_recording_stance = front_rec
+                state.wrist_near_waist = w_waist
+                state.torso_angle_deg = torso_ang
+                state.knee_angle_deg = knee_ang
+                state.frame_w = w_img
+                state.frame_h = h_img
                 state.cameras_visited = cameras_visited
+                if state.anchor_center_norm is None:
+                    state.anchor_center_norm = (cx, cy)
 
                 # EMA keypoint smoothing eliminates single-frame jitter
                 if raw_kpt is not None:
@@ -315,20 +372,74 @@ class CameraTracker:
                     if state.baseline_shoulder_y is None and raw_kpt[5][2] > 0.4 and raw_kpt[6][2] > 0.4:
                         state.baseline_shoulder_y = ((raw_kpt[5][1] + raw_kpt[6][1]) * 0.5) / max(1.0, float(h_img))
 
-                    raw_posture, head_yaw, hand_near_ear = classify_pose_posture(
+                    p_info = analyze_pose_details(
                         state.keypoints, (x1, y1, x2, y2), state.baseline_shoulder_y, h_img
                     )
-                    state.head_yaw = head_yaw
-                    state.hand_near_ear = hand_near_ear
+                    raw_posture = p_info["posture"]
+                    state.head_yaw = p_info["head_yaw"]
+                    state.hand_near_ear = p_info["hand_near_ear"]
+                    state.front_recording_stance = p_info["front_recording_stance"]
+                    state.wrist_near_waist = p_info["wrist_near_waist"]
+                    state.torso_angle_deg = p_info["torso_angle_deg"]
+                    state.knee_angle_deg = p_info["knee_angle_deg"]
 
-                # Majority vote over last 5 frames for rock-solid posture stability
+                    # Track normalized wrist velocity (shoulder-span units per second) for agitation/strike detection
+                    sh_span = (
+                        max(16.0, abs(float(state.keypoints[5][0] - state.keypoints[6][0])))
+                        if (state.keypoints[5][2] > 0.35 and state.keypoints[6][2] > 0.35)
+                        else max(24.0, (x2 - x1) * 0.45)
+                    )
+                    lw = (float(state.keypoints[9][0]), float(state.keypoints[9][1])) if state.keypoints[9][2] > 0.32 else (-1.0, -1.0)
+                    rw = (float(state.keypoints[10][0]), float(state.keypoints[10][1])) if state.keypoints[10][2] > 0.32 else (-1.0, -1.0)
+                    state.wrist_history.append((lw, rw, sh_span, ts))
+                    if len(state.wrist_history) >= 3:
+                        plw, prw, pspan, pts_w = state.wrist_history[-3]
+                        dtw = max(0.05, ts - pts_w)
+                        speeds = []
+                        if lw[0] >= 0 and plw[0] >= 0:
+                            speeds.append(math.hypot(lw[0] - plw[0], lw[1] - plw[1]) / max(16.0, pspan) / dtw)
+                        if rw[0] >= 0 and prw[0] >= 0:
+                            speeds.append(math.hypot(rw[0] - prw[0], rw[1] - prw[1]) / max(16.0, pspan) / dtw)
+                        state.wrist_speed_norm = max(speeds) if speeds else 0.0
+
+                # Track real left<->right head-scan transitions in last 15s (reconnaissance indicator)
+                if state.head_yaw in ("LOOKING_LEFT", "LOOKING_RIGHT"):
+                    state.yaw_history.append((state.head_yaw, ts))
+                recent_yaws = [y for y, yt in state.yaw_history if (ts - yt) <= 15.0]
+                transitions = 0
+                for yi in range(1, len(recent_yaws)):
+                    if recent_yaws[yi] != recent_yaws[yi - 1]:
+                        transitions += 1
+                state.head_scan_transitions = transitions
+
+                # Majority vote over last 7 frames for rock-solid posture stability
                 state.posture_history.append(raw_posture)
                 most_common, count = Counter(state.posture_history).most_common(1)[0]
                 if count >= 2 or len(state.posture_history) < 3:
                     state.posture = most_common
+                if state.posture != prev_posture:
+                    state.posture_change_ts.append(ts)
+                    state.posture_since_ts = ts
+                    state.posture_dwell_seconds = 0.0
+                else:
+                    if state.posture_since_ts <= 0.0:
+                        state.posture_since_ts = ts
+                    state.posture_dwell_seconds = ts - state.posture_since_ts
+                state.posture_changes_count = sum(1 for pt in state.posture_change_ts if (ts - pt) <= 10.0)
 
                 state.trajectory.append((cx, cy, ts))
                 state.area_history.append(area_norm)
+                state.height_history.append((height_norm, ts))
+
+                # Fall velocity: sudden normalized height collapse within ~1.5s
+                h_hist = [(hn, ht) for hn, ht in state.height_history if (ts - ht) <= 1.8]
+                if len(h_hist) >= 3:
+                    max_h = max(hn for hn, _ in h_hist)
+                    drop = max_h - height_norm
+                    dt_h = max(0.15, ts - h_hist[0][1])
+                    state.fall_velocity = max(0.0, drop / dt_h)
+                else:
+                    state.fall_velocity = 0.0
 
                 pts = list(state.trajectory)
                 if len(pts) >= 3:
@@ -339,28 +450,42 @@ class CameraTracker:
                     dy = cy - ry
                     dist = float(np.hypot(dx, dy))
                     state.speed_norm = dist / dt
+                    if state.speed_norm >= 0.24:
+                        state.high_speed_streak += 1
+                    else:
+                        state.high_speed_streak = 0
+                    # Slowly adapt personal baseline speed when not sprinting
+                    if state.speed_norm < 0.18:
+                        state.baseline_speed_norm = 0.92 * state.baseline_speed_norm + 0.08 * state.speed_norm
 
                     # Direction & depth motion (approaching / moving away / left / right)
                     areas = list(state.area_history)
                     area_delta = (areas[-1] - areas[0]) / max(0.01, areas[0]) if len(areas) >= 6 else 0.0
-                    if state.speed_norm < 0.025 and abs(area_delta) < 0.14:
+                    if state.speed_norm < 0.03 and abs(area_delta) < 0.16:
                         state.movement_dir = "STATIONARY"
-                    elif area_delta > 0.18:
+                    elif area_delta > 0.20:
                         state.movement_dir = "APPROACHING"
-                    elif area_delta < -0.18:
+                    elif area_delta < -0.20:
                         state.movement_dir = "MOVING_AWAY"
                     elif abs(dx) >= abs(dy):
                         state.movement_dir = "MOVING_RIGHT" if dx > 0 else "MOVING_LEFT"
                     else:
                         state.movement_dir = "MOVING_CLOSER" if dy > 0 else "MOVING_BACK"
 
+                    # Compute tortuosity ONLY over the last 15 seconds with a wider deadzone
+                    # so seated breathing/shifting NEVER triggers false PACING_ERRATIC!
+                    win_pts = [p for p in pts if (ts - p[2]) <= 15.0]
                     total_path = 0.0
-                    for i in range(1, len(pts)):
-                        step = float(np.hypot(pts[i][0] - pts[i - 1][0], pts[i][1] - pts[i - 1][1]))
-                        if step > 0.008:  # Filter sub-percent bbox jitter
+                    for i in range(1, len(win_pts)):
+                        step = float(np.hypot(win_pts[i][0] - win_pts[i - 1][0], win_pts[i][1] - win_pts[i - 1][1]))
+                        if step > 0.022:
                             total_path += step
-                    net_disp = float(np.hypot(pts[-1][0] - pts[0][0], pts[-1][1] - pts[0][1]))
-                    state.tortuosity = (total_path / max(0.04, net_disp)) if total_path >= 0.20 else 1.0
+                    net_disp = (
+                        float(np.hypot(win_pts[-1][0] - win_pts[0][0], win_pts[-1][1] - win_pts[0][1]))
+                        if len(win_pts) >= 2
+                        else 0.0
+                    )
+                    state.tortuosity = (total_path / max(0.08, net_disp)) if total_path >= 0.35 else 1.0
 
             active_states.append(state)
 
